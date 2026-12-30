@@ -6,6 +6,22 @@
 
 ---
 
+## Try the learning workflow
+
+1. Open the demo lecture from the dashboard, or upload a recording you have permission to process.
+2. Ask a question by text or microphone; choose a supported language where appropriate.
+3. Inspect the returned transcript passage and timestamp, then play the corresponding part of the original recording.
+4. Compare the evidence with the question instead of relying on a generated answer alone.
+
+| Action | What to expect |
+| --- | --- |
+| Search an indexed lecture | Ranked transcript passages with time ranges |
+| Play a result | Listen to the corresponding lecture moment |
+| Upload / record | Store authorized audio; indexing depends on available speech recognition |
+| Missing or failed STT | New speech cannot be reliably transcribed; review the status and do not assume a complete index |
+
+**Recording privacy:** Obtain permission before uploading or recording classroom audio. When a cloud speech service is configured, audio can be sent to it. Do not upload sensitive recordings to a shared demonstration. Benchmark results below describe the reference fixture, not a guarantee on real-world lectures.
+
 ## 1. Product Vision
 
 In Indian college classrooms, teachers blend **English, Hindi, and Hinglish** when explaining deep engineering concepts. When students prepare for exams or review complex topics like Recursion, Call Stack, or Binary Tree Traversals, re-watching 60-minute recordings to locate a 40-second explanation is agonizingly slow.
@@ -17,7 +33,7 @@ Traditional LLM summary bots invent hallucinations, fabricated quotations, and i
    > *"Sir ne recursion ka base case kaise explain kiya tha?"*
 2. **Gnani AI Prisma Speech-to-Text** transcribes the spoken question.
 3. The **Hybrid Multilingual Retrieval Engine** locates the exact passage.
-4. ClassTrace **retrieves and plays the teacher's original recorded voice** directly from that exact moment in the lecture.
+4. ClassTrace retrieves and plays the corresponding recording excerpt for review. Retrieval may be imperfect; the source audio remains the evidence.
 
 ---
 
