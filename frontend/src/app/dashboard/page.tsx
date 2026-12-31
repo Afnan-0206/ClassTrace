@@ -47,14 +47,15 @@ export type GlassSettings = {
 
 // Pure Crystal Clear Glass Default
 const DEFAULT_GLASS: GlassSettings = {
-  blur: 24,
-  opacity: 0.18,
-  saturation: 1.1,
-  tint: '#ffffff',
-  edge: 0.85,
+  blur: 0,
+  opacity: 0.9,
+  saturation: 1,
+  tint: '#d8c9a7',
+  edge: 0.05,
 };
 
 const GLASS_PRESETS = [
+  { name: 'Focus Studio', value: DEFAULT_GLASS },
   { name: 'Crystal Clear', value: { blur: 24, opacity: 0.18, saturation: 1.1, edge: 0.85, tint: '#ffffff' } },
   { name: 'Ultra Pure Glass', value: { blur: 12, opacity: 0.12, saturation: 1.05, edge: 0.95, tint: '#f8fafc' } },
   { name: 'Liquid Silver', value: { blur: 28, opacity: 0.24, saturation: 1.15, edge: 0.75, tint: '#e2e8f0' } },
@@ -378,7 +379,7 @@ function DashboardContent() {
       <style dangerouslySetInnerHTML={{ __html: CRYSTAL_GLASS_STYLES }} />
 
       {/* Crystal Glass Ambient Depth Overlay */}
-      <div className="gw-room-shade fixed inset-0 z-0 bg-[#030407]/40 backdrop-blur-[1px] pointer-events-none" aria-hidden="true" />
+      <div className="gw-room-shade fixed inset-0 z-0 bg-[#1b1915]/40 pointer-events-none" aria-hidden="true" />
 
       {/* Main Workspace Frame */}
       <div className="relative z-10 flex flex-col h-full w-full overflow-hidden">
@@ -420,6 +421,15 @@ function DashboardContent() {
             ref={mainRef}
             className="flex-1 min-w-0 p-3 sm:p-4 lg:p-5 overflow-y-auto space-y-3.5 custom-scrollbar relative"
           >
+            <section aria-label="How to search a lecture" className="gw-panel p-3 sm:p-4 rounded-2xl">
+              <p className="text-[11px] font-semibold uppercase tracking-wider text-[#d8c9a7]">Your study workflow</p>
+              <ol className="mt-2 grid grid-cols-1 sm:grid-cols-3 gap-2 text-xs leading-relaxed text-white/90">
+                <li><strong className="text-[#e8d5a1]">01</strong> Select a lecture</li>
+                <li><strong className="text-[#e8d5a1]">02</strong> Ask by text or voice</li>
+                <li><strong className="text-[#e8d5a1]">03</strong> Play and verify the matching passage</li>
+              </ol>
+              <p className="mt-2 text-[11px] leading-relaxed text-white/65">Results are study clues. Listen to the source audio to confirm the context.</p>
+            </section>
             {/* Lecture Hero Section */}
             {isLectureLoading ? (
               <div className="ct-skeleton h-24 rounded-2xl w-full" />
@@ -462,7 +472,7 @@ function DashboardContent() {
                       className="btn-press flex-1 sm:flex-initial flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-xl bg-white/[0.08] hover:bg-white/[0.15] text-white border border-white/[0.15] text-xs font-semibold transition-colors shadow-sm"
                     >
                       <Play className="size-3 fill-current text-white" />
-                      <span>Play Start</span>
+                      <span>Play from start</span>
                     </button>
 
                     <button
@@ -478,7 +488,7 @@ function DashboardContent() {
               </div>
             ) : (
               <div className="gw-panel p-6 text-center text-[#94A3B8] text-sm rounded-2xl">
-                Select a lecture from the sidebar to begin searching.
+                Choose a sample lecture, upload a permitted recording or record with consent. Then ask a question about the lecture.
               </div>
             )}
 
@@ -699,7 +709,7 @@ function DashboardContent() {
             type="button"
             onClick={() => updateGlass(DEFAULT_GLASS)}
           >
-            Reset Crystal Defaults
+            Reset to Focus Studio
           </button>
         </aside>
       )}
@@ -754,13 +764,13 @@ function DashboardContent() {
 
 const CRYSTAL_GLASS_STYLES = `
 .gw-root {
-  background: #030407;
+  background: #1b1915;
   color: #F8FAFC;
   isolation: isolate;
 }
 
 .gw-glass {
-  background: rgba(14, 16, 22, calc(var(--gw-opacity, 0.18) * 100%));
+  background: rgba(37, 34, 28, calc(var(--gw-opacity, 0.9) * 100%));
   backdrop-filter: blur(var(--gw-blur, 24px)) saturate(var(--gw-saturation, 1.1));
   -webkit-backdrop-filter: blur(var(--gw-blur, 24px)) saturate(var(--gw-saturation, 1.1));
   box-shadow:
@@ -791,7 +801,7 @@ const CRYSTAL_GLASS_STYLES = `
 }
 
 .gw-panel {
-  background: rgba(255, 255, 255, calc((0.025 + var(--gw-opacity, 0.18) * 0.25) * 100%));
+  background: rgba(216, 201, 167, calc((0.035 + var(--gw-opacity, 0.9) * 0.045) * 100%));
   backdrop-filter: blur(calc(var(--gw-blur, 24px) * 0.9));
   -webkit-backdrop-filter: blur(calc(var(--gw-blur, 24px) * 0.9));
   border-radius: 18px;
@@ -803,12 +813,23 @@ const CRYSTAL_GLASS_STYLES = `
         transparent
       ),
     0 12px 32px -16px rgba(0, 0, 0, 0.7);
-  border: 1px solid rgba(255, 255, 255, 0.09);
+  border: 1px solid rgba(216, 201, 167, 0.18);
   position: relative;
+}
+.gw-root :focus-visible {
+  outline: 2px solid #e8d5a1;
+  outline-offset: 3px;
+}
+@media (prefers-reduced-motion: reduce) {
+  .gw-root *, .gw-root *::before, .gw-root *::after {
+    scroll-behavior: auto !important;
+    animation-duration: 0.01ms !important;
+    transition-duration: 0.01ms !important;
+  }
 }
 
 .gw-sidebar-wrap aside {
-  background: rgba(10, 12, 16, calc(var(--gw-opacity, 0.18) * 100% + 0.1)) !important;
+  background: rgba(37, 34, 28, calc(var(--gw-opacity, 0.9) * 100%)) !important;
   backdrop-filter: blur(var(--gw-blur, 24px)) saturate(var(--gw-saturation, 1.1));
   -webkit-backdrop-filter: blur(var(--gw-blur, 24px)) saturate(var(--gw-saturation, 1.1));
 }
