@@ -30,7 +30,7 @@ export interface Lecture {
   audio_url: string;
   duration_seconds: number;
   file_size_bytes: number;
-  status: 'PENDING' | 'PROCESSING' | 'COMPLETED' | 'FAILED';
+  status: 'PENDING' | 'RECORDED' | 'PROCESSING' | 'COMPLETED' | 'FAILED';
   language_detected?: string;
   error_message?: string;
   segment_count: number;
@@ -81,6 +81,8 @@ export interface ConfigStatus {
   gnani_model: string;
   supabase_configured: boolean;
   active_database: string;
+  local_deletion_available?: boolean;
+  recording_mode?: string;
   message?: string;
 }
 

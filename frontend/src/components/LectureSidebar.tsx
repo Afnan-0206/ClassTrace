@@ -20,6 +20,7 @@ import {
   Calendar,
   Check,
   X,
+  Trash2,
 } from 'lucide-react';
 
 interface LectureSidebarProps {
@@ -31,6 +32,7 @@ interface LectureSidebarProps {
   isCollapsed?: boolean;
   onToggleCollapse?: () => void;
   onShareLecture?: (lectureId: string) => void;
+  onDeleteLecture?: (lecture: Lecture) => void;
 }
 
 export const LectureSidebar: React.FC<LectureSidebarProps> = ({
@@ -42,6 +44,7 @@ export const LectureSidebar: React.FC<LectureSidebarProps> = ({
   isCollapsed = false,
   onToggleCollapse,
   onShareLecture,
+  onDeleteLecture,
 }) => {
   const [searchQuery, setSearchQuery] = useState('');
   const [activeMenuId, setActiveMenuId] = useState<string | null>(null);
@@ -258,12 +261,21 @@ export const LectureSidebar: React.FC<LectureSidebarProps> = ({
                             )}
                             <span>{copiedId === lec.id ? 'Copied ID' : 'Copy ID'}</span>
                           </button>
+                          {!isDemo && onDeleteLecture && !isProcessing && (
+                            <button type="button" onClick={(e)=>{e.stopPropagation();setActiveMenuId(null);onDeleteLecture(lec);}}
+                              className="w-full flex items-center gap-1.5 px-2 py-1.5 rounded-lg text-left text-rose-300 hover:bg-white/[0.08]">
+                              <Trash2 className="size-3" /><span>Delete recording</span>
+                            </button>
+                          )}
                         </div>
                       )}
                     </div>
                   </div>
                 </div>
 
+                <p className="mt-1.5 pl-1.5 text-[11px] text-white/65">
+                  {lec.status === 'RECORDED' ? 'Audio stored · transcript unavailable' : isProcessing ? 'Transcribing audio' : isFailed ? 'Transcription failed' : lec.segment_count ? 'Transcript available' : 'Transcript unavailable'}
+                </p>
                 {/* Sub-meta */}
                 <div className="mt-2 flex items-center justify-between text-[10px] text-white/50 font-mono pl-1.5">
                   <span className="flex items-center gap-1">

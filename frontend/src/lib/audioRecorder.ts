@@ -57,6 +57,9 @@ export class AudioRecorder {
 
       this.mediaRecorder.start(100); // 100ms chunks
     } catch (err: unknown) {
+      this.mediaStream?.getTracks().forEach(track => track.stop());
+      if (this.animationFrameId) cancelAnimationFrame(this.animationFrameId);
+      if (this.audioContext && this.audioContext.state !== 'closed') await this.audioContext.close().catch(() => {});
       const error = err as Error;
       if (error.name === 'NotAllowedError' || error.name === 'PermissionDeniedError') {
         throw new Error('Microphone permission denied. Please allow microphone access in your browser settings.');
@@ -86,6 +89,9 @@ export class AudioRecorder {
 
     update();
   }
+
+  pause(): void { if (this.mediaRecorder?.state === 'recording') this.mediaRecorder.pause(); }
+  resume(): void { if (this.mediaRecorder?.state === 'paused') this.mediaRecorder.resume(); }
 
   async stop(): Promise<Blob> {
     return new Promise((resolve, reject) => {

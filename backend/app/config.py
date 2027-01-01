@@ -47,6 +47,12 @@ class Settings(BaseSettings):
     SUPABASE_ANON_KEY: str = ""
     SUPABASE_SERVICE_ROLE_KEY: str = ""
 
+    # Private recording access defaults to demo-only, even on misconfigured hosts.
+    PRIVATE_RECORDING_MODE: str = "disabled"  # disabled | local | owner
+    PRIVATE_RECORDING_OWNER_ID: str = ""
+    PRIVATE_RECORDING_TOKEN: str = ""
+    PRIVATE_RECORDING_ORIGIN: str = ""
+
     # Audio Processing & Storage
     AUDIO_STORAGE_PATH: str = str(AUDIO_STORAGE_DIR)
     MAX_UPLOAD_SIZE_MB: int = 150

@@ -41,7 +41,7 @@ class LectureCreate(LectureBase):
 class LectureResponse(LectureBase):
     id: str
     audio_url: str
-    status: str  # PENDING, PROCESSING, COMPLETED, FAILED
+    status: str  # PENDING, RECORDED, PROCESSING, COMPLETED, FAILED
     language_detected: Optional[str] = None
     error_message: Optional[str] = None
     segment_count: int = 0
@@ -110,6 +110,8 @@ class ConfigStatusResponse(BaseModel):
     gnani_model: str
     supabase_configured: bool
     active_database: str
+    local_deletion_available: bool = False
+    recording_mode: str = "disabled"
     message: Optional[str] = None
 
 

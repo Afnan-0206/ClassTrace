@@ -10,6 +10,7 @@ export const DEFAULT_DEMO_LECTURE: Lecture = {
   status: 'COMPLETED',
   language_detected: 'Hinglish (Hindi + English)',
   created_at: '2026-11-07T12:00:00Z',
+  updated_at: '2026-11-07T12:00:00Z',
   segment_count: 8,
   chapters: [
     {
@@ -44,6 +45,7 @@ export const DEFAULT_DEMO_LECTURE: Lecture = {
   segments: [
     {
       id: 'seg_001',
+      sequence_order: 0,
       lecture_id: '00000000-0000-4000-a000-000000000001',
       start_time: 0.0,
       end_time: 32.0,
@@ -53,6 +55,7 @@ export const DEFAULT_DEMO_LECTURE: Lecture = {
     },
     {
       id: 'seg_002',
+      sequence_order: 1,
       lecture_id: '00000000-0000-4000-a000-000000000001',
       start_time: 32.0,
       end_time: 65.0,
@@ -62,6 +65,7 @@ export const DEFAULT_DEMO_LECTURE: Lecture = {
     },
     {
       id: 'seg_003',
+      sequence_order: 2,
       lecture_id: '00000000-0000-4000-a000-000000000001',
       start_time: 65.0,
       end_time: 102.0,
@@ -71,6 +75,7 @@ export const DEFAULT_DEMO_LECTURE: Lecture = {
     },
     {
       id: 'seg_004',
+      sequence_order: 3,
       lecture_id: '00000000-0000-4000-a000-000000000001',
       start_time: 102.0,
       end_time: 140.0,
@@ -80,6 +85,7 @@ export const DEFAULT_DEMO_LECTURE: Lecture = {
     },
     {
       id: 'seg_005',
+      sequence_order: 4,
       lecture_id: '00000000-0000-4000-a000-000000000001',
       start_time: 140.0,
       end_time: 180.0,
@@ -89,6 +95,7 @@ export const DEFAULT_DEMO_LECTURE: Lecture = {
     },
     {
       id: 'seg_006',
+      sequence_order: 5,
       lecture_id: '00000000-0000-4000-a000-000000000001',
       start_time: 180.0,
       end_time: 225.0,
@@ -98,6 +105,7 @@ export const DEFAULT_DEMO_LECTURE: Lecture = {
     },
     {
       id: 'seg_007',
+      sequence_order: 6,
       lecture_id: '00000000-0000-4000-a000-000000000001',
       start_time: 225.0,
       end_time: 270.0,
@@ -107,6 +115,7 @@ export const DEFAULT_DEMO_LECTURE: Lecture = {
     },
     {
       id: 'seg_008',
+      sequence_order: 7,
       lecture_id: '00000000-0000-4000-a000-000000000001',
       start_time: 270.0,
       end_time: 308.0,
@@ -166,19 +175,23 @@ export function localSearchInDemoLecture(query: string): SearchResponse {
 
   if (relevantMatches.length === 0) {
     return {
+      success: true,
       query,
       results: [],
       has_sufficient_evidence: false,
       total_matches: 0,
       message: 'The instructor did not cover or explain this specific concept in the recorded lecture.',
-      response_time_ms: 12,
-      source: 'Client Fallback Engine',
+
     };
   }
 
   const results: SearchResultSegment[] = relevantMatches.map((m) => ({
     id: m.segment.id,
     lecture_id: m.segment.lecture_id,
+    lecture_title: DEFAULT_DEMO_LECTURE.title,
+    audio_url: DEFAULT_DEMO_LECTURE.audio_url,
+    semantic_score: 0,
+    keyword_score: m.score,
     start_time: m.segment.start_time,
     end_time: m.segment.end_time,
     transcript: m.segment.transcript,
@@ -189,13 +202,12 @@ export function localSearchInDemoLecture(query: string): SearchResponse {
   }));
 
   return {
+    success: true,
     query,
     results,
     has_sufficient_evidence: true,
     total_matches: results.length,
-    synthesized_answer: `Found in lecture between ${results[0].start_time}s and ${results[0].end_time}s.`,
-    response_time_ms: 15,
-    source: 'Client Grounded Engine',
+    message: 'Matches from the bundled demo lecture only.',
   };
 }
 
