@@ -102,6 +102,12 @@ class DatabaseAdapter:
         )
         """)
 
+        # Upgrade local stores without assigning ownership to existing records.
+        columns = {row[1] for row in cursor.execute("PRAGMA table_info(lectures)")}
+        for name,kind in (("owner_id","TEXT"),("consent_recorded_at","TEXT"),("provider_submitted","INTEGER DEFAULT 0")):
+            if name not in columns:
+                cursor.execute(f"ALTER TABLE lectures ADD COLUMN {name} {kind}")
+
         cursor.execute("CREATE INDEX IF NOT EXISTS idx_segments_lecture_id ON transcript_segments(lecture_id)")
         cursor.execute("CREATE INDEX IF NOT EXISTS idx_segments_timestamps ON transcript_segments(lecture_id, start_time)")
         cursor.execute("CREATE INDEX IF NOT EXISTS idx_embeddings_lecture_id ON lecture_embeddings(lecture_id)")
@@ -131,7 +137,10 @@ class DatabaseAdapter:
             "language_detected": lecture_data.get("language_detected"),
             "error_message": lecture_data.get("error_message"),
             "created_at": now,
-            "updated_at": now
+            "updated_at": now,
+            "owner_id": lecture_data.get("owner_id"),
+            "consent_recorded_at": lecture_data.get("consent_recorded_at"),
+            "provider_submitted": bool(lecture_data.get("provider_submitted",False))
         }
 
         if self.use_supabase and self.supabase_client:
@@ -147,12 +156,12 @@ class DatabaseAdapter:
         cursor = conn.cursor()
         cursor.execute("""
             INSERT OR REPLACE INTO lectures 
-            (id, title, filename, audio_url, duration_seconds, file_size_bytes, status, language_detected, error_message, created_at, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            (id, title, filename, audio_url, duration_seconds, file_size_bytes, status, language_detected, error_message, created_at, updated_at, owner_id, consent_recorded_at, provider_submitted)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """, (
             record["id"], record["title"], record["filename"], record["audio_url"],
             record["duration_seconds"], record["file_size_bytes"], record["status"],
-            record["language_detected"], record["error_message"], record["created_at"], record["updated_at"]
+            record["language_detected"], record["error_message"], record["created_at"], record["updated_at"], record["owner_id"], record["consent_recorded_at"], record["provider_submitted"]
         ))
         conn.commit()
         conn.close()
@@ -202,12 +211,14 @@ class DatabaseAdapter:
         conn.close()
         return True
 
-    async def list_lectures(self) -> List[Dict[str, Any]]:
+    async def list_lectures(self, owner_id: Optional[str] = None) -> List[Dict[str, Any]]:
         if self.use_supabase:
-            res = self.supabase_client.table("lectures").select("*").order("created_at", desc=True).execute()
+            query = self.supabase_client.table("lectures").select("*")
+            if owner_id: query = query.eq("owner_id",owner_id)
+            res = query.order("created_at", desc=True).execute()
             lectures = res.data or []
             for lec in lectures:
-                lec["segment_count"] = len(await self.get_all_segments(lec["id"])) if lec["status"] == "COMPLETED" else 0
+                lec["segment_count"] = len(await self.get_all_segments(lec["id"],owner_id)) if lec["status"] == "COMPLETED" else 0
             return lectures
 
         conn = self._get_sqlite_conn()
@@ -216,27 +227,30 @@ class DatabaseAdapter:
             SELECT l.*, COUNT(CASE WHEN l.status = 'COMPLETED' AND NOT (s.transcript LIKE 'Live lecture recording of %' AND s.transcript LIKE '%. Audio captured and stored successfully.') THEN s.id END) as segment_count
             FROM lectures l
             LEFT JOIN transcript_segments s ON l.id = s.lecture_id
+            WHERE (? IS NULL OR l.owner_id = ?)
             GROUP BY l.id
             ORDER BY l.created_at DESC
-        """)
+        """,(owner_id,owner_id))
         rows = [dict(r) for r in cursor.fetchall()]
         conn.close()
         return rows
 
-    async def get_lecture(self, lecture_id: str) -> Optional[Dict[str, Any]]:
+    async def get_lecture(self, lecture_id: str, owner_id: Optional[str] = None) -> Optional[Dict[str, Any]]:
         if self.use_supabase:
-            res = self.supabase_client.table("lectures").select("*").eq("id", lecture_id).execute()
+            query = self.supabase_client.table("lectures").select("*").eq("id", lecture_id)
+            if owner_id: query = query.eq("owner_id",owner_id)
+            res = query.execute()
             if not res.data:
                 return None
             lec = res.data[0]
-            segs = await self.get_all_segments(lecture_id) if lec["status"] == "COMPLETED" else []
+            segs = await self.get_all_segments(lecture_id,owner_id) if lec["status"] == "COMPLETED" else []
             lec["segments"] = segs
             lec["segment_count"] = len(segs)
             return lec
 
         conn = self._get_sqlite_conn()
         cursor = conn.cursor()
-        cursor.execute("SELECT * FROM lectures WHERE id = ?", (lecture_id,))
+        cursor.execute("SELECT * FROM lectures WHERE id = ? AND (? IS NULL OR owner_id = ?)", (lecture_id,owner_id,owner_id))
         row = cursor.fetchone()
         if not row:
             conn.close()
@@ -248,6 +262,32 @@ class DatabaseAdapter:
         lec["segment_count"] = len(lec["segments"])
         conn.close()
         return lec
+
+    async def owned_audio(self, filename: str, owner_id: str):
+        if self.use_supabase:
+            rows = self.supabase_client.table("lectures").select("id,filename").eq("filename",filename).eq("owner_id",owner_id).execute().data or []
+            return rows[0] if rows else None
+        conn = self._get_sqlite_conn()
+        try:
+            row = conn.execute("SELECT id,filename FROM lectures WHERE filename=? AND owner_id=?", (filename,owner_id)).fetchone()
+            return dict(row) if row else None
+        finally:
+            conn.close()
+
+    async def mark_provider_submission(self, lecture_id: str):
+        # Conservatively persist intent BEFORE sending; a network ambiguity still
+        # means a provider may retain a copy. A failed write prevents submission.
+        if self.use_supabase:
+            res=self.supabase_client.table("lectures").update({"provider_submitted":True}).eq("id",lecture_id).execute()
+            if not res.data: raise RuntimeError("Provider submission intent was not persisted.")
+            return
+        conn=self._get_sqlite_conn()
+        try:
+            with conn:
+                if conn.execute("UPDATE lectures SET provider_submitted=1 WHERE id=?", (lecture_id,)).rowcount!=1:
+                    raise RuntimeError("Provider submission intent was not persisted.")
+        finally:
+            conn.close()
 
     # ------------------ SEGMENTS & EMBEDDINGS ------------------
 
@@ -373,21 +413,22 @@ class DatabaseAdapter:
         conn.commit()
         conn.close()
 
-    async def get_all_segments(self, lecture_id: Optional[str] = None) -> List[Dict[str, Any]]:
+    async def get_all_segments(self, lecture_id: Optional[str] = None, owner_id: Optional[str] = None) -> List[Dict[str, Any]]:
         """Fetch all source segments across completed lectures only."""
         if self.use_supabase:
             records = []
             offset = 0
             while True:
                 query = self.supabase_client.table("transcript_segments").select(
-                    "*,lecture:lectures!inner(title,audio_url,status)"
+                    "*,lecture:lectures!inner(title,audio_url,status,owner_id)"
                 ).eq("lecture.status", "COMPLETED")
+                if owner_id: query = query.eq("lecture.owner_id",owner_id)
                 if lecture_id:
                     query = query.eq("lecture_id", lecture_id)
                 batch = query.order("lecture_id").order("sequence_order").range(offset,offset+499).execute().data or []
                 for row in batch:
                     lecture = row.get("lecture")
-                    if lecture and lecture.get("status") == "COMPLETED" and not is_status_placeholder(row):
+                    if lecture and lecture.get("status") == "COMPLETED" and (not owner_id or lecture.get("owner_id") == owner_id) and not is_status_placeholder(row):
                         records.append({**{k:v for k,v in row.items() if k != "lecture"},
                                         "lecture_title":lecture["title"], "audio_url":lecture["audio_url"]})
                 if len(batch) < 500:
@@ -402,17 +443,17 @@ class DatabaseAdapter:
                 SELECT s.*, l.title as lecture_title, l.audio_url
                 FROM transcript_segments s
                 JOIN lectures l ON s.lecture_id = l.id
-                WHERE s.lecture_id = ? AND l.status = 'COMPLETED'
+                WHERE s.lecture_id = ? AND l.status = 'COMPLETED' AND (? IS NULL OR l.owner_id=?)
                 ORDER BY s.sequence_order ASC
-            """, (lecture_id,))
+            """, (lecture_id,owner_id,owner_id))
         else:
             cursor.execute("""
                 SELECT s.*, l.title as lecture_title, l.audio_url
                 FROM transcript_segments s
                 JOIN lectures l ON s.lecture_id = l.id
-                WHERE l.status = 'COMPLETED'
+                WHERE l.status = 'COMPLETED' AND (? IS NULL OR l.owner_id=?)
                 ORDER BY l.created_at DESC, s.sequence_order ASC
-            """)
+            """,(owner_id,owner_id))
 
         rows = [dict(r) for r in cursor.fetchall()]
         conn.close()

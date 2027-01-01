@@ -16,7 +16,7 @@ import { BenchmarkModal } from '@/components/BenchmarkModal';
 import { StudyKitModal } from '@/components/StudyKitModal';
 import { ShortcutsModal } from '@/components/ShortcutsModal';
 import { ToastProvider, useToast } from '@/components/ui/toast';
-import { fetchConfigStatus, fetchLectures, fetchLectureDetail, formatTime, searchByText } from '@/lib/api';
+import { fetchConfigStatus, fetchLectures, fetchLectureDetail, formatTime, searchByText, deleteLecture } from '@/lib/api';
 import { Lecture, ConfigStatus, SearchResponse, BookmarkItem, SearchResultSegment, TranscriptSegment } from '@/types';
 import {
   Clock,
@@ -338,7 +338,20 @@ function DashboardContent() {
   const handleUploadSuccess = (newLecture: Lecture) => {
     setLectures((prev) => [newLecture, ...prev]);
     handleSelectLecture(newLecture.id);
-    success('Lecture Indexed Successfully', `${newLecture.title} is now searchable`);
+    success('Recording saved', newLecture.status === 'COMPLETED' ? `${newLecture.title} is searchable` : newLecture.status === 'PROCESSING' ? 'Audio saved; transcription is processing.' : 'Audio saved; transcript unavailable.');
+  };
+
+  const handleDeleteLecture=async (lecture: Lecture)=>{
+    if (!window.confirm('Delete this recording and its local evidence? Provider copies, if submitted, cannot be verified as deleted.')) return;
+    try {
+      const result=await deleteLecture(lecture.id);
+      setLectures(prev=>prev.filter(x=>x.id!==lecture.id));
+      if(selectedLecture?.id===lecture.id){
+        setSelectedLecture(null);
+        setSearchResponse(null);
+      }
+      success('Recording removed',result.message);
+    } catch (err) {window.alert(err instanceof Error ? err.message : 'Unable to delete this recording.');}
   };
 
   const handleShareCurrentLecture = () => {
@@ -413,6 +426,7 @@ function DashboardContent() {
               isCollapsed={isSidebarCollapsed}
               onToggleCollapse={toggleSidebar}
               onShareLecture={handleShareCurrentLecture}
+              onDeleteLecture={config?.local_deletion_available ? handleDeleteLecture : undefined}
             />
           </div>
 

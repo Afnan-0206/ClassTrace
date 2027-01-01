@@ -110,6 +110,8 @@ class ConfigStatusResponse(BaseModel):
     gnani_model: str
     supabase_configured: bool
     active_database: str
+    local_deletion_available: bool = False
+    recording_mode: str = "disabled"
     message: Optional[str] = None
 
 

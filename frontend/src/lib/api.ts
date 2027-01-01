@@ -1,7 +1,7 @@
 import { Lecture, SearchResponse, VoiceSearchResponse, ConfigStatus, BenchmarkReport, SupportedLanguage, SUPPORTED_LANGUAGES, GnaniModel, EvonReasoningResponse } from '@/types';
 import { DEFAULT_DEMO_LECTURE, localSearchInDemoLecture } from '@/lib/demoLectureData';
 
-const API_BASE = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:8000';
+const API_BASE = process.env.NEXT_PUBLIC_API_URL ?? 'http://localhost:8000';
 
 export async function fetchConfigStatus(): Promise<ConfigStatus> {
   try {
@@ -53,7 +53,7 @@ export async function fetchLectureDetail(id: string): Promise<Lecture | null> {
     const res = await fetch(`${API_BASE}/api/lectures/${id}`);
     if (res.ok) {
       const detail = await res.json();
-      if (detail && detail.segments && detail.segments.length > 0) {
+      if (detail && detail.id === id) {
         return detail;
       }
     }
@@ -69,12 +69,18 @@ export async function fetchLectureDetail(id: string): Promise<Lecture | null> {
 export async function uploadLecture(
   file: File,
   title?: string,
-  languageCode: string = 'indic-auto'
+  languageCode: string = 'indic-auto',
+  consent = false,
+  cloudConsent = false,
+  recordingId?: string
 ): Promise<{ success: boolean; lecture: Lecture; message: string }> {
   const formData = new FormData();
   formData.append('file', file);
   if (title) formData.append('title', title);
   if (languageCode) formData.append('language_code', languageCode);
+  formData.append('consent', String(consent));
+  formData.append('cloud_transcription_consent', String(cloudConsent));
+  if (recordingId) formData.append('recording_id', recordingId);
 
   const res = await fetch(`${API_BASE}/api/lectures/upload`, {
     method: 'POST',
@@ -93,12 +99,16 @@ export async function recordLiveLecture(
   title: string,
   languageCode: string = 'indic-auto',
   segments?: Array<{ start_time: number; end_time: number; transcript: string; speaker?: string }>,
-  recordingId?: string
+  recordingId?: string,
+  consent = false,
+  cloudConsent = false
 ): Promise<{ success: boolean; lecture: Lecture; message: string }> {
   const formData = new FormData();
   formData.append('file', audioBlob, 'live_classroom_recording.webm');
   formData.append('title', title);
   formData.append('language_code', languageCode);
+  formData.append('consent',String(consent));
+  formData.append('cloud_transcription_consent',String(cloudConsent));
   if (recordingId) formData.append('recording_id', recordingId);
   if (segments && segments.length > 0) {
     formData.append('segments_json', JSON.stringify(segments));
@@ -113,6 +123,13 @@ export async function recordLiveLecture(
   if (!res.ok) {
     throw new Error(data.detail || data.message || 'Failed to save live recording');
   }
+  return data;
+}
+
+export async function deleteLecture(id: string): Promise<{success:boolean; message:string; provider_deletion_verified?: boolean | null}> {
+  const response=await fetch(`${API_BASE}/api/lectures/${encodeURIComponent(id)}`,{method:'DELETE'});
+  const data=await response.json();
+  if (!response.ok) throw new Error(data.detail || 'Unable to delete the recording.');
   return data;
 }
 

@@ -21,6 +21,9 @@ export const UploadModal: React.FC<UploadModalProps> = ({
   const [title, setTitle] = useState('');
   const [languageCode, setLanguageCode] = useState('indic-auto');
   const [isUploading, setIsUploading] = useState(false);
+  const [consent,setConsent]=useState(false);
+  const [cloudConsent,setCloudConsent]=useState(false);
+  const [recordingId,setRecordingId]=useState('');
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
@@ -67,6 +70,9 @@ export const UploadModal: React.FC<UploadModalProps> = ({
     }
 
     setSelectedFile(file);
+    setRecordingId(crypto.randomUUID());
+    setConsent(false);
+    setCloudConsent(false);
     if (!title) {
       const cleanName = file.name.replace(/\.[^/.]+$/, '').replace(/[_-]/g, ' ');
       setTitle(cleanName);
@@ -75,15 +81,16 @@ export const UploadModal: React.FC<UploadModalProps> = ({
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!selectedFile) return;
+    if (!selectedFile || !consent) return;
 
     setErrorMsg(null);
     setIsUploading(true);
 
     try {
       const finalTitle = title.trim() || selectedFile.name;
-      const response = await uploadLecture(selectedFile, finalTitle, languageCode);
+      const response = await uploadLecture(selectedFile, finalTitle, languageCode,consent,cloudConsent,recordingId);
       onUploadSuccess(response.lecture);
+      setSelectedFile(null);setConsent(false);setCloudConsent(false);
       onClose();
     } catch (err: unknown) {
       const error = err as Error;
@@ -95,7 +102,7 @@ export const UploadModal: React.FC<UploadModalProps> = ({
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 backdrop-blur-sm p-4 animate-fade-in">
-      <div className="relative w-full max-w-lg rounded-xl border border-slate-800 bg-slate-900 p-6 shadow-2xl">
+      <div className="relative w-full max-w-lg rounded-xl border border-slate-800 bg-slate-900 p-6 shadow-2xl max-h-[calc(100dvh-2rem)] overflow-y-auto">
         <button
           type="button"
           onClick={onClose}
@@ -110,7 +117,7 @@ export const UploadModal: React.FC<UploadModalProps> = ({
             Upload Classroom Lecture Audio
           </h2>
           <p className="text-xs text-slate-400 mt-1">
-            Audio will be converted with FFmpeg and transcribed using Gnani AI Prisma Batch STT.
+            Audio is converted and stored privately first. Cloud transcription is optional.
           </p>
         </div>
 
@@ -207,6 +214,10 @@ export const UploadModal: React.FC<UploadModalProps> = ({
             </div>
           )}
 
+          <div className="space-y-2 rounded-lg bg-slate-950/70 p-3 mb-3 text-xs text-slate-300">
+            <label className="flex gap-2 items-start"><input type="checkbox" checked={consent} disabled={isUploading} onChange={e=>setConsent(e.target.checked)} /><span>I have permission from everyone recorded to store this audio.</span></label>
+            <label className="flex gap-2 items-start"><input type="checkbox" checked={cloudConsent} disabled={isUploading} onChange={e=>setCloudConsent(e.target.checked)} /><span>Send to Gnani for cloud transcription (provider retention may differ).</span></label>
+          </div>
           <div className="flex justify-end gap-2 pt-2">
             <button
               type="button"
@@ -219,7 +230,7 @@ export const UploadModal: React.FC<UploadModalProps> = ({
 
             <button
               type="submit"
-              disabled={!selectedFile || isUploading}
+              disabled={!selectedFile || !consent || isUploading}
               className="px-4 py-1.5 rounded-lg text-xs font-semibold text-slate-950 bg-sky-400 hover:bg-sky-300 disabled:opacity-40 transition-colors flex items-center gap-1.5"
             >
               {isUploading ? (
@@ -228,7 +239,7 @@ export const UploadModal: React.FC<UploadModalProps> = ({
                   <span>Processing Audio...</span>
                 </>
               ) : (
-                <span>Upload & Transcribe</span>
+                <span>{cloudConsent ? 'Upload & Transcribe' : 'Save audio'}</span>
               )}
             </button>
           </div>

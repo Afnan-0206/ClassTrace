@@ -17,7 +17,9 @@ with sync_playwright() as p:
         if '/api/lectures/record' in url:
             payload=r.request.post_data_buffer or b''
             recording_id=re.search(rb'name="recording_id"\r\n\r\n([a-f0-9-]+)',payload)
-            assert recording_id, f'No recording id'
+            assert recording_id, 'No recording id'
+            assert b'name="consent"\r\n\r\ntrue' in payload
+            assert b'name="cloud_transcription_consent"\r\n\r\nfalse' in payload
             attempts.append(recording_id.group(1))
             if len(attempts)==1: r.fulfill(status=503,json={'detail':'Synthetic interruption'});return
             lecture={'id':attempts[-1].decode(),'title':'Synthetic recording','filename':'stub.wav','audio_url':'/api/audio/stub.wav','duration_seconds':3,'file_size_bytes':200,'status':'RECORDED','segment_count':0,'created_at':'2027-01-01','updated_at':'2027-01-01'}

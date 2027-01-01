@@ -16,11 +16,12 @@ import math
 from pathlib import Path
 from typing import Optional, List
 
-from fastapi import FastAPI, UploadFile, File, Form, HTTPException, BackgroundTasks, Query
+from fastapi import Request, Depends, FastAPI, UploadFile, File, Form, HTTPException, BackgroundTasks, Query
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, StreamingResponse, FileResponse
 
 from backend.app.config import settings, AUDIO_STORAGE_DIR, DEMO_DATA_DIR
+from backend.app.private_recordings import private_owner
 from backend.app.database import db
 from backend.app.schemas import (
     LectureResponse, LectureDetailResponse, TextSearchRequest, SearchResponse,
@@ -47,7 +48,7 @@ app = FastAPI(
 # Enable CORS for Next.js frontend
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],  # Allows local dev and production frontends
+    allow_origins=settings.CORS_ORIGINS + ([settings.PRIVATE_RECORDING_ORIGIN.rstrip("/")] if settings.PRIVATE_RECORDING_ORIGIN else []),
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -57,12 +58,8 @@ app.add_middleware(
 @app.on_event("startup")
 async def startup_event():
     logger.info("Initializing ClassTrace server...")
-    # Seed demonstration lecture if database is empty
-    try:
-        from backend.app.mock_data_generator import seed_demo_lecture
-        await seed_demo_lecture(force_recreate=False)
-    except Exception as e:
-        logger.error(f"Demo lecture initialization notice: {e}")
+    # Demo evidence is bundled with the frontend and benchmark fixtures.
+    # Never auto-seed a configured private database or send TTS requests on startup.
 
 
 # ------------------ CONFIGURATION & HEALTH ------------------
@@ -98,6 +95,8 @@ async def get_config_status():
         gnani_model=settings.GNANI_STT_MODEL,
         supabase_configured=supabase_ok,
         active_database=active_db,
+        local_deletion_available=settings.PRIVATE_RECORDING_MODE=="local" and not db.use_supabase,
+        recording_mode=settings.PRIVATE_RECORDING_MODE,
         message=msg
     )
 
@@ -124,7 +123,7 @@ async def get_models():
 
 
 @app.post("/api/tts/synthesize")
-async def synthesize_speech(req: TimbreTTSRequest):
+async def synthesize_speech(req: TimbreTTSRequest, owner: str = Depends(private_owner)):
     """
     Synthesizes speech using Gnani Timbre v2.5 with authentic Indic prosody,
     Indian names, numerals, and lakh and crore cadence.
@@ -151,7 +150,7 @@ async def synthesize_speech(req: TimbreTTSRequest):
 
 
 @app.post("/api/reasoning/evon")
-async def reason_with_evon(req: EvonReasoningRequest):
+async def reason_with_evon(req: EvonReasoningRequest, owner: str = Depends(private_owner)):
     """
     Executes multilingual Indic reasoning using Evon v3.3 (30B MoE • 128K Context).
     Extracts core concepts, verifies grounding against teacher's exact words,
@@ -159,7 +158,7 @@ async def reason_with_evon(req: EvonReasoningRequest):
     """
     passages = req.passages
     if not passages and req.lecture_id:
-        segments = await db.get_all_segments(req.lecture_id)
+        segments = await db.get_all_segments(req.lecture_id,owner)
         if segments:
             search_res = retrieval_engine.search(req.query, segments, limit=3)
             passages = [
@@ -188,22 +187,22 @@ async def reason_with_evon(req: EvonReasoningRequest):
 # ------------------ LECTURE MANAGEMENT ------------------
 
 @app.get("/api/lectures", response_model=List[LectureResponse])
-async def list_lectures():
-    lectures = await db.list_lectures()
+async def list_lectures(owner: str = Depends(private_owner)):
+    lectures = await db.list_lectures(owner)
     return lectures
 
 
 @app.get("/api/lectures/{lecture_id}", response_model=LectureDetailResponse)
-async def get_lecture_detail(lecture_id: str):
-    lecture = await db.get_lecture(lecture_id)
+async def get_lecture_detail(lecture_id: str, owner: str = Depends(private_owner)):
+    lecture = await db.get_lecture(lecture_id,owner)
     if not lecture:
         raise HTTPException(status_code=404, detail="Lecture not found.")
 
     # Attach real audio peaks
     filename = lecture.get("filename")
-    if filename:
+    if filename == f"{lecture_id}.wav":
         audio_path = AUDIO_STORAGE_DIR / filename
-        if audio_path.exists():
+        if audio_path.is_file() and not audio_path.is_symlink():
             try:
                 peaks = audio_processor.extract_audio_peaks(str(audio_path), num_peaks=100)
                 lecture["peaks"] = peaks
@@ -217,6 +216,35 @@ async def get_lecture_detail(lecture_id: str):
         lecture["chapters"] = chapters
 
     return lecture
+
+
+@app.delete("/api/lectures/{lecture_id}")
+async def delete_lecture(lecture_id: str, owner: str = Depends(private_owner)):
+    try:
+        lecture_id = str(uuid.UUID(lecture_id))
+    except ValueError:
+        raise HTTPException(404,"Lecture not found.")
+    lecture = await db.get_lecture(lecture_id,owner)
+    if not lecture:
+        raise HTTPException(404,"Lecture not found.")
+    # Hosted storage must be proven persistent and owner-scoped before enabling
+    # any destructive API; local deletion uses an explicit owned CLI/API flow.
+    if db.use_supabase or settings.PRIVATE_RECORDING_MODE != "local":
+        raise HTTPException(409,"Hosted deletion is not enabled until storage and provider retention are reviewed.")
+    if lecture["status"] in ("PROCESSING","PENDING"):
+        raise HTTPException(409,"Wait for transcription to settle before deletion.")
+    from backend.scripts.delete_local_recording import delete_local_recording
+    from backend.app import database
+    try:
+        deleted = delete_local_recording(database.LOCAL_DB_PATH,AUDIO_STORAGE_DIR,lecture_id,owner_id=owner)
+    except RuntimeError:
+        raise HTTPException(409,"Local deletion could not be completed.")
+    if not deleted:
+        raise HTTPException(404,"Lecture not found.")
+    provider_possible=bool(lecture.get("provider_submitted"))
+    return {"success":True,"local_deleted":True,
+        "provider_deletion_verified":False if provider_possible else None,
+        "message":"Local recording deleted. A possible provider copy remains unverified." if provider_possible else "Local recording and evidence deleted."}
 
 
 # ------------------ BACKGROUND TRANSCRIPTION PIPELINE ------------------
@@ -234,7 +262,8 @@ async def process_batch_transcription(lecture_id: str, local_audio_path: str, fi
         with open(local_audio_path, "rb") as f:
             audio_bytes = f.read()
 
-        # 2. Submit to Gnani Batch API
+        # 2. Persist possible provider retention before any outbound call.
+        await db.mark_provider_submission(lecture_id)
         gnani_job_id = await gnani_client.create_batch_job(
             audio_bytes=audio_bytes,
             filename=filename,
@@ -321,94 +350,19 @@ async def upload_lecture(
     background_tasks: BackgroundTasks,
     file: UploadFile = File(...),
     title: Optional[str] = Form(None),
-    language_code: Optional[str] = Form("indic-auto")
+    language_code: Optional[str] = Form("indic-auto"),
+    consent: bool = Form(False),
+    cloud_transcription_consent: bool = Form(False),
+    recording_id: Optional[str] = Form(None),
+    owner: str = Depends(private_owner),
 ):
-    """
-    Accepts student/teacher uploaded lecture audio.
-    Validates file, converts to standardized WAV, and initiates Gnani Batch STT.
-    """
-    contents = await file.read()
-    file_size = len(contents)
-    filename = file.filename or "uploaded_lecture.wav"
-
-    # 1. Validation
-    is_valid, error_msg = audio_processor.validate_audio_file(filename, file_size)
-    if not is_valid:
-        raise HTTPException(status_code=400, detail=error_msg)
-
-    lecture_id = str(uuid.uuid4())
-    lecture_title = (title or Path(filename).stem.replace("_", " ").title()).strip()
-
-    # 2. Save temporary uploaded file
-    safe_name = f"{lecture_id}_{Path(filename).name}"
-    raw_path = AUDIO_STORAGE_DIR / f"raw_{safe_name}"
-    with open(raw_path, "wb") as f:
-        f.write(contents)
-
-    # 3. Standardize audio using FFmpeg to 16kHz mono WAV
-    std_filename = f"{lecture_id}.wav"
-    std_path = AUDIO_STORAGE_DIR / std_filename
-    try:
-        audio_processor.convert_to_standard_wav(str(raw_path), str(std_path))
-        duration = audio_processor.get_audio_duration(str(std_path))
-    except Exception as e:
-        logger.error(f"FFmpeg audio processing failed: {e}")
-        # If conversion fails, use raw file
-        std_path = raw_path
-        std_filename = f"raw_{safe_name}"
-        duration = 0.0
-
-    # 4. Check Gnani Credentials
-    if not settings.is_gnani_configured:
-        # Create lecture record with FAILED status and explicit prompt message
-        record = {
-            "id": lecture_id,
-            "title": lecture_title,
-            "filename": std_filename,
-            "audio_url": f"/api/audio/{std_filename}",
-            "duration_seconds": duration,
-            "file_size_bytes": file_size,
-            "status": "FAILED",
-            "error_message": (
-                "GNANI_API_KEY is not configured in backend/.env. "
-                "ClassTrace strictly adheres to evidence-based AI and will not simulate fake transcription. "
-                "Please configure your Gnani API key to transcribe new recordings."
-            )
-        }
-        await db.create_lecture(record)
-        return JSONResponse(
-            status_code=400,
-            content={
-                "success": False,
-                "lecture_id": lecture_id,
-                "message": record["error_message"],
-                "lecture": record
-            }
-        )
-
-    # 5. Create lecture record in PENDING state
-    record = {
-        "id": lecture_id,
-        "title": lecture_title,
-        "filename": std_filename,
-        "audio_url": f"/api/audio/{std_filename}",
-        "duration_seconds": duration,
-        "file_size_bytes": file_size,
-        "status": "PROCESSING",
-        "error_message": None,
-        "language_detected": language_code
-    }
-    created_lecture = await db.create_lecture(record)
-
-    # 6. Dispatch background worker
-    background_tasks.add_task(process_batch_transcription, lecture_id, str(std_path), std_filename, language_code)
-
-    return {
-        "success": True,
-        "lecture_id": lecture_id,
-        "message": "Lecture uploaded successfully. Gnani AI Batch Speech-to-Text processing started.",
-        "lecture": created_lecture
-    }
+    """Use one private, consented recording storage path for files and microphones."""
+    original_name = file.filename or "lecture.wav"
+    valid, error = audio_processor.validate_audio_file(original_name, 0)
+    if not valid:
+        raise HTTPException(400,error)
+    return await record_live_lecture(background_tasks,file,title or Path(original_name).stem,
+        language_code,None,recording_id,consent,cloud_transcription_consent,owner)
 
 
 def validate_recording_segments(raw, duration):
@@ -442,8 +396,14 @@ async def record_live_lecture(
     language_code: Optional[str] = Form("indic-auto"),
     segments_json: Optional[str] = Form(None),
     recording_id: Optional[str] = Form(None),
+    consent: bool = Form(False),
+    cloud_transcription_consent: bool = Form(False),
+    owner: str = Depends(private_owner),
 ):
     """Store audio independently from transcription. Browser captions are not evidence."""
+    if not consent:
+        raise HTTPException(400,"Recording permission must be explicitly confirmed.")
+    transcribe = cloud_transcription_consent and settings.is_gnani_configured
     limit = settings.MAX_UPLOAD_SIZE_MB * 1024 * 1024
     contents = await file.read(limit + 1)
     if len(contents) > limit:
@@ -454,6 +414,8 @@ async def record_live_lecture(
         lecture_id = str(uuid.UUID(recording_id)) if recording_id else str(uuid.uuid4())
     except ValueError:
         raise HTTPException(status_code=422, detail="Invalid recording identifier.")
+    if lecture_id == "00000000-0000-4000-a000-000000000001":
+        raise HTTPException(409,"Recording identifier unavailable.")
     lecture_title = (title or f"Live Class Recording - {datetime.now():%d %b %Y, %I:%M %p}").strip()
     if not lecture_title or len(lecture_title) > 200:
         raise HTTPException(status_code=422, detail="Lecture title must contain 1–200 characters.")
@@ -461,8 +423,10 @@ async def record_live_lecture(
     raw_path = AUDIO_STORAGE_DIR / raw_filename
     existing = await db.get_lecture(lecture_id)
     if existing:
-        if raw_path.exists() and raw_path.read_bytes() == contents:
-            return {"success": True, "lecture_id": lecture_id, "message": "Recording already saved.", "lecture": existing}
+        if existing.get("owner_id") != owner:
+            raise HTTPException(409,"Recording identifier unavailable.")
+        if raw_path.is_file() and not raw_path.is_symlink() and raw_path.read_bytes() == contents:
+            return {"success": True, "lecture_id": lecture_id, "message": "Recording already saved.", "lecture": LectureResponse(**existing).model_dump()}
         raise HTTPException(status_code=409, detail="Recording identifier already used.")
     std_filename = f"{lecture_id}.wav"
     std_path = AUDIO_STORAGE_DIR / std_filename
@@ -474,7 +438,7 @@ async def record_live_lecture(
     except FileExistsError:
         # A prior cloud response may have been lost after the audio write. Reuse
         # only the exact same recording bytes; never overwrite another recording.
-        if raw_path.read_bytes() != contents:
+        if not raw_path.is_file() or raw_path.is_symlink() or raw_path.read_bytes() != contents:
             raise HTTPException(status_code=409, detail="Recording identifier already used; retry with the original recording.")
     try:
         audio_processor.convert_to_standard_wav(str(raw_path), str(std_path))
@@ -494,9 +458,10 @@ async def record_live_lecture(
         "id": lecture_id, "title": lecture_title, "filename": std_filename,
         "audio_url": f"/api/audio/{std_filename}", "duration_seconds": duration,
         "file_size_bytes": len(contents),
-        "status": "PROCESSING" if settings.is_gnani_configured else "RECORDED",
-        "error_message": None if settings.is_gnani_configured else "Audio saved; transcription provider is not configured.",
-        "language_detected": language_code or "indic-auto"
+        "status": "PROCESSING" if transcribe else "RECORDED",
+        "error_message": None if transcribe else "Audio saved; cloud transcription was not requested or is not configured.",
+        "language_detected": language_code or "indic-auto",
+        "owner_id":owner, "consent_recorded_at":datetime.now().astimezone().isoformat()
     }
     try:
         created_lecture = await db.create_lecture(record)
@@ -505,20 +470,20 @@ async def record_live_lecture(
         # before the network response was lost. Same-ID/bytes retry reconciles it.
         raise HTTPException(status_code=503, detail="Recording save could not be confirmed. Retry your local backup.")
     created_lecture["segment_count"] = 0
-    if settings.is_gnani_configured:
+    if transcribe:
         background_tasks.add_task(process_batch_transcription, lecture_id, str(std_path), std_filename, language_code)
-    return {"success": True, "lecture_id": lecture_id, "message": "Recording saved.", "lecture": created_lecture}
+    return {"success": True, "lecture_id": lecture_id, "message": "Recording saved.", "lecture": LectureResponse(**created_lecture).model_dump()}
 
 
 # ------------------ RETRIEVAL ENGINE (SEARCH) ------------------
 
 @app.post("/api/search/text", response_model=SearchResponse)
-async def search_text(req: TextSearchRequest):
+async def search_text(req: TextSearchRequest, owner: str = Depends(private_owner)):
     """
     Search lecture transcripts using Hybrid Multilingual Vector + BM25 Retrieval.
     Returns the top 3 verified passages or an explicit no-result state.
     """
-    segments = await db.get_all_segments(req.lecture_id)
+    segments = await db.get_all_segments(req.lecture_id,owner)
     if not segments:
         return SearchResponse(
             success=True,
@@ -547,7 +512,8 @@ async def search_voice(
     language_code: Optional[str] = Form("indic-auto"),
     context_timestamp: Optional[float] = Form(None),
     follow_up: Optional[bool] = Form(False),
-    fallback_text: Optional[str] = Form(None)
+    fallback_text: Optional[str] = Form(None),
+    owner: str = Depends(private_owner)
 ):
     """
     Accepts student's spoken question from the microphone in any Indian language.
@@ -567,99 +533,107 @@ async def search_voice(
     with open(raw_query_path, "wb") as f:
         f.write(contents)
 
-    # Convert to 16kHz WAV for Gnani STT
     try:
-        audio_processor.convert_to_standard_wav(str(raw_query_path), str(wav_query_path))
-        with open(wav_query_path, "rb") as f:
-            query_wav_bytes = f.read()
-    except Exception as e:
-        logger.warning(f"Audio conversion failed: {e}. Using raw bytes.")
-        query_wav_bytes = contents
-
-    recognized_text = ""
-    detected_lang = language_code or "indic-auto"
-    processing_time = 0.5
-
-    # 1. Attempt Gnani Synchronous STT if configured
-    if settings.is_gnani_configured:
+        # Convert to 16kHz WAV for Gnani STT
         try:
-            stt_result = await gnani_client.transcribe_short_audio(
-                audio_bytes=query_wav_bytes,
-                filename=f"query_{query_id}.wav",
-                language_code=language_code or settings.GNANI_LANGUAGE_CODE,
-                model=settings.GNANI_STT_MODEL
-            )
-            recognized_text = stt_result.get("transcript", "").strip()
-            detected_lang = stt_result.get("detected_language") or detected_lang
-            processing_time = stt_result.get("processing_time") or 0.5
-        except Exception as exc:
-            logger.warning(f"Gnani voice transcription error: {exc}. Checking fallback...")
-            if not fallback_text:
-                raise HTTPException(status_code=502, detail=f"Gnani Speech-to-Text API failed: {str(exc)}")
+            audio_processor.convert_to_standard_wav(str(raw_query_path), str(wav_query_path))
+            with open(wav_query_path, "rb") as f:
+                query_wav_bytes = f.read()
+        except Exception as e:
+            logger.warning(f"Audio conversion failed: {e}. Using raw bytes.")
+            query_wav_bytes = contents
 
-    # 2. If Gnani not configured or returned empty, use client speech transcription fallback
-    if not recognized_text and fallback_text and fallback_text.strip():
-        recognized_text = fallback_text.strip()
-        logger.info(f"Using speech recognition fallback text: '{recognized_text}'")
+        stt_result = {}
+        recognized_text = ""
+        detected_lang = language_code or "indic-auto"
+        processing_time = 0.5
 
-    if not recognized_text:
-        if not settings.is_gnani_configured:
-            raise HTTPException(
-                status_code=400,
-                detail=(
-                    "GNANI_API_KEY is not configured in backend/.env. "
-                    "Please configure GNANI_API_KEY or speak clearly through browser speech recognition."
+        # 1. Attempt Gnani Synchronous STT if configured
+        if settings.is_gnani_configured:
+            try:
+                stt_result = await gnani_client.transcribe_short_audio(
+                    audio_bytes=query_wav_bytes,
+                    filename=f"query_{query_id}.wav",
+                    language_code=language_code or settings.GNANI_LANGUAGE_CODE,
+                    model=settings.GNANI_STT_MODEL
+                )
+                recognized_text = stt_result.get("transcript", "").strip()
+                detected_lang = stt_result.get("detected_language") or detected_lang
+                processing_time = stt_result.get("processing_time") or 0.5
+            except Exception as exc:
+                logger.warning(f"Gnani voice transcription error: {exc}. Checking fallback...")
+                if not fallback_text:
+                    raise HTTPException(status_code=502, detail=f"Gnani Speech-to-Text API failed: {str(exc)}")
+
+        # 2. If Gnani not configured or returned empty, use client speech transcription fallback
+        if not recognized_text and fallback_text and fallback_text.strip():
+            recognized_text = fallback_text.strip()
+            logger.info("Using browser speech recognition fallback.")
+
+        if not recognized_text:
+            if not settings.is_gnani_configured:
+                raise HTTPException(
+                    status_code=400,
+                    detail=(
+                        "GNANI_API_KEY is not configured in backend/.env. "
+                        "Please configure GNANI_API_KEY or speak clearly through browser speech recognition."
+                    )
+                )
+            return VoiceSearchResponse(
+                success=False,
+                recognized_text="",
+                detected_language=detected_lang,
+                processing_time_seconds=processing_time,
+                search_response=SearchResponse(
+                    success=True,
+                    query="",
+                    has_sufficient_evidence=False,
+                    total_matches=0,
+                    results=[],
+                    message="Could not clearly recognize any speech in the audio recording. Please try speaking again."
                 )
             )
-        return VoiceSearchResponse(
-            success=False,
-            recognized_text="",
-            detected_language=detected_lang,
-            processing_time_seconds=processing_time,
-            search_response=SearchResponse(
-                success=True,
-                query="",
-                has_sufficient_evidence=False,
-                total_matches=0,
-                results=[],
-                message="Could not clearly recognize any speech in the audio recording. Please try speaking again."
-            )
+
+        # Hybrid Retrieval with Pan-Indic Intent Mapping
+        segments = await db.get_all_segments(lecture_id,owner)
+        search_res = retrieval_engine.search(
+            recognized_text,
+            segments,
+            limit=limit,
+            context_timestamp=context_timestamp,
+            follow_up=bool(follow_up)
         )
 
-    # Hybrid Retrieval with Pan-Indic Intent Mapping
-    segments = await db.get_all_segments(lecture_id)
-    search_res = retrieval_engine.search(
-        recognized_text,
-        segments,
-        limit=limit,
-        context_timestamp=context_timestamp,
-        follow_up=bool(follow_up)
-    )
-
-    return VoiceSearchResponse(
-        success=True,
-        recognized_text=recognized_text,
-        detected_language=stt_result.get("detected_language") or language_code,
-        processing_time_seconds=stt_result.get("processing_time"),
-        search_response=search_res
-    )
+        return VoiceSearchResponse(
+            success=True,
+            recognized_text=recognized_text,
+            detected_language=detected_lang,
+            processing_time_seconds=processing_time,
+            search_response=search_res
+        )
+    finally:
+        raw_query_path.unlink(missing_ok=True)
+        wav_query_path.unlink(missing_ok=True)
 
 
 # ------------------ AUDIO PLAYBACK STREAMING ------------------
 
 @app.get("/api/audio/{filename}")
-async def stream_audio(filename: str):
+async def stream_audio(filename: str, owner: str = Depends(private_owner)):
     """
     Stream original audio with HTTP Range support for instant browser seeking to exact timestamps.
     """
+    # A filesystem path alone never authorizes playback. New records use
+    # generated UUID filenames and matching owner metadata. Legacy files are not claimed.
+    try:
+        canonical_id = str(uuid.UUID(Path(filename).stem))
+    except (ValueError,AttributeError):
+        raise HTTPException(404,"Audio file not found.")
+    if filename != canonical_id + ".wav" or not await db.owned_audio(filename,owner):
+        raise HTTPException(404,"Audio file not found.")
     file_path = AUDIO_STORAGE_DIR / filename
-    if not file_path.exists():
-        # Check demo directory
-        demo_path = DEMO_DATA_DIR / filename
-        if demo_path.exists():
-            file_path = demo_path
-        else:
-            raise HTTPException(status_code=404, detail="Audio file not found on server.")
+    if not file_path.is_file() or file_path.is_symlink():
+        raise HTTPException(404,"Audio file not found.")
 
     # Return file with media type
     ext = file_path.suffix.lower()
@@ -673,7 +647,7 @@ async def stream_audio(filename: str):
     return FileResponse(
         path=str(file_path),
         media_type=media_types.get(ext, "audio/wav"),
-        filename=filename
+        filename=filename, headers={"Cache-Control":"private, no-store"}
     )
 
 
@@ -704,7 +678,11 @@ async def run_benchmark():
 
     benchmark_queries = gt_data.get("benchmark_queries", [])
     lecture_id = "00000000-0000-4000-a000-000000000001"
-    segments = await db.get_all_segments(lecture_id)
+    # Public benchmark never reads the private database, regardless of reserved ID collisions.
+    segments = [{**segment, "id":f"demo-{i}","lecture_id":lecture_id,
+                 "lecture_title":gt_data.get("lecture_meta",{}).get("title","Bundled demo"),
+                 "audio_url":"/demo/dsa_recursion_trees_lecture.wav","sequence_order":i}
+                for i,segment in enumerate(gt_data["segments"])]
 
     eval_items: List[BenchmarkEvaluationItem] = []
     hit_1_count = 0

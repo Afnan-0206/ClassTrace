@@ -35,6 +35,7 @@ export const LiveClassRecorderModal: React.FC<LiveClassRecorderModalProps> = ({
   const [liveSegments, setLiveSegments] = useState<LiveSegment[]>([]);
   const [interimText, setInterimText] = useState('');
   const [consent, setConsent] = useState(false);
+  const [cloudConsent, setCloudConsent] = useState(false);
   const [captionsEnabled, setCaptionsEnabled] = useState(false);
   const recordingIdRef = useRef<string>('');
   const elapsedRef = useRef(0);
@@ -235,13 +236,14 @@ export const LiveClassRecorderModal: React.FC<LiveClassRecorderModalProps> = ({
     try {
       const finalTitle = title.trim() || `Live Lecture - ${new Date().toLocaleDateString('en-IN')}`;
       // Browser captions are a preview only and never submitted as verified source speech.
-      const response = await recordLiveLecture(blob, finalTitle, languageCode, undefined, recordingIdRef.current);
+      const response = await recordLiveLecture(blob, finalTitle, languageCode, undefined, recordingIdRef.current, consent, cloudConsent);
       setRecordedBlob(null);
       setConsent(false);
+      setCloudConsent(false);
       onRecordSuccess(response.lecture);
       onClose();
-    } catch {
-      setErrorMsg('Recording is still on this device. Retry saving or download your backup before closing.');
+    } catch (error) {
+      setErrorMsg('Recording is still on this device. '+(error instanceof Error ? error.message+' ' : '')+'Retry saving or download your backup before closing.');
     } finally {
       setIsSaving(false);
       setAudioLevel(0);
@@ -283,6 +285,7 @@ export const LiveClassRecorderModal: React.FC<LiveClassRecorderModalProps> = ({
     if ((recordedBlob || isRecording) && !window.confirm('Discard this unsaved recording? Download a backup first if you need it.')) return;
     setRecordedBlob(null);
     setConsent(false);
+    setCloudConsent(false);
     if (timerRef.current) clearInterval(timerRef.current);
     if (recorderRef.current && isRecording) {
       recorderRef.current.stop().catch(() => {});
@@ -335,8 +338,9 @@ export const LiveClassRecorderModal: React.FC<LiveClassRecorderModalProps> = ({
 
         {!isRecording && !recordedBlob && (
           <div className="mb-4 rounded-xl border border-slate-700 bg-slate-900 p-3 text-xs text-slate-300 space-y-2">
-            <p>When cloud transcription is configured, saved audio is sent to Gnani. Browser speech recognition may also use your browser provider.</p>
+            <p>Audio is stored in your configured private library. Gnani transcription is optional; browser captions may use your browser provider.</p>
             <label className="flex gap-2 items-start"><input type="checkbox" checked={consent} onChange={e => setConsent(e.target.checked)} /><span>I have permission from the lecturer and anyone recorded, and understand audio will be uploaded.</span></label>
+            <label className="flex gap-2 items-start"><input type="checkbox" checked={cloudConsent} onChange={e => setCloudConsent(e.target.checked)} /><span>Send this recording to Gnani for cloud transcription (provider retention may differ).</span></label>
             <label className="flex gap-2 items-start"><input type="checkbox" checked={captionsEnabled} onChange={e => setCaptionsEnabled(e.target.checked)} /><span>Enable optional unverified browser captions.</span></label>
           </div>
         )}

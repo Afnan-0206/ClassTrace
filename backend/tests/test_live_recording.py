@@ -37,6 +37,8 @@ def local_only(monkeypatch, tmp_path):
     monkeypatch.setattr(main, "AUDIO_STORAGE_DIR", tmp_path)
     monkeypatch.setattr(database, "LOCAL_DB_PATH", tmp_path / "test.db")
     monkeypatch.setattr(main.settings, "GNANI_API_KEY", "")
+    monkeypatch.setattr(main.settings, "PRIVATE_RECORDING_MODE", "local")
+    monkeypatch.setattr(main.settings, "HOST","127.0.0.1")
     monkeypatch.setattr(db, "use_supabase", False)
     db._init_sqlite()
 
@@ -48,10 +50,10 @@ def anyio_backend(): return "asyncio"
 async def test_live_class_recording_pipeline():
     import uuid
     transport = ASGITransport(app=app)
-    async with AsyncClient(transport=transport, base_url="http://test") as client:
+    async with AsyncClient(transport=transport, base_url="http://127.0.0.1") as client:
         audio = generate_test_wav_bytes(3.0)
         recording_id = str(uuid.uuid4())
-        data = {"title":"Synthetic lecture", "recording_id": recording_id}
+        data = {"title":"Synthetic lecture", "recording_id": recording_id,"consent":"true"}
         def files(): return {"file":("lecture.wav", audio, "audio/wav")}
         response = await client.post("/api/lectures/record", files=files(), data=data)
         assert response.status_code == 200, response.text
@@ -72,15 +74,15 @@ async def test_live_class_recording_pipeline():
 @pytest.mark.anyio
 async def test_browser_captions_unverified_and_invalid_timestamps():
     transport = ASGITransport(app=app)
-    async with AsyncClient(transport=transport, base_url="http://test") as client:
+    async with AsyncClient(transport=transport, base_url="http://127.0.0.1") as client:
         def files(): return {"file":("lecture.wav", generate_test_wav_bytes(3), "audio/wav")}
         segment = {"start_time":0, "end_time":2.5,"transcript":"Synthetic browser caption","speaker":"Unverified"}
-        accepted = await client.post("/api/lectures/record", files=files(), data={"segments_json":json.dumps([segment])})
+        accepted = await client.post("/api/lectures/record", files=files(), data={"consent":"true","segments_json":json.dumps([segment])})
         assert accepted.status_code == 200,accepted.text
         assert accepted.json()["lecture"]["segment_count"] == 0
         assert await db.get_all_segments(accepted.json()["lecture_id"]) == []
         for invalid in [{**segment,"end_time":30},{**segment,"start_time":True},{**segment,"transcript":""}]:
-            response = await client.post("/api/lectures/record", files=files(), data={"segments_json":json.dumps([invalid])})
+            response = await client.post("/api/lectures/record", files=files(), data={"consent":"true","segments_json":json.dumps([invalid])})
             assert response.status_code == 422,response.text
         assert len(await db.list_lectures()) == 1
 
@@ -89,8 +91,8 @@ async def test_browser_captions_unverified_and_invalid_timestamps():
 async def test_batch_replaces_existing_transcripts():
     from backend.app import main
     transport = ASGITransport(app=app)
-    async with AsyncClient(transport=transport, base_url="http://test") as client:
-        response = await client.post("/api/lectures/record", files={"file":("lecture.wav",generate_test_wav_bytes(3),"audio/wav")})
+    async with AsyncClient(transport=transport, base_url="http://127.0.0.1") as client:
+        response = await client.post("/api/lectures/record", files={"file":("lecture.wav",generate_test_wav_bytes(3),"audio/wav")},data={"consent":"true"})
         lecture_id = response.json()["lecture_id"]
         segment = {"start_time":0.0,"end_time":1.0,"transcript":"Synthetic source sentence","speaker":"Unidentified"}
         await db.replace_transcript_segments(lecture_id, [segment])
@@ -106,8 +108,8 @@ async def test_batch_replaces_existing_transcripts():
 async def test_delete_local_recording(local_only, tmp_path):
     from backend.scripts.delete_local_recording import delete_local_recording
     transport = ASGITransport(app=app)
-    async with AsyncClient(transport=transport, base_url="http://test") as client:
-        response = await client.post("/api/lectures/record", files={"file":("lecture.wav",generate_test_wav_bytes(3),"audio/wav")})
+    async with AsyncClient(transport=transport, base_url="http://127.0.0.1") as client:
+        response = await client.post("/api/lectures/record", files={"file":("lecture.wav",generate_test_wav_bytes(3),"audio/wav")},data={"consent":"true"})
         lecture_id = response.json()["lecture_id"]
         assert delete_local_recording(tmp_path / "test.db", tmp_path, lecture_id)
         assert await db.get_lecture(lecture_id) is None
@@ -120,8 +122,8 @@ async def test_mock_batch_ready_and_failure(monkeypatch, tmp_path):
     from unittest.mock import AsyncMock
     from backend.app import main
     transport = ASGITransport(app=app)
-    async with AsyncClient(transport=transport, base_url="http://test") as client:
-        response = await client.post("/api/lectures/record", files={"file":("lecture.wav",generate_test_wav_bytes(3),"audio/wav")})
+    async with AsyncClient(transport=transport, base_url="http://127.0.0.1") as client:
+        response = await client.post("/api/lectures/record", files={"file":("lecture.wav",generate_test_wav_bytes(3),"audio/wav")},data={"consent":"true"})
     lecture_id = response.json()["lecture_id"]
     path = str(tmp_path / f"{lecture_id}.wav")
     async def no_sleep(_): return None
@@ -152,9 +154,9 @@ async def test_cloud_write_failure_preserves_same_id_retry(monkeypatch, tmp_path
     transport=ASGITransport(app=app)
     recording_id=str(uuid.uuid4())
     audio=generate_test_wav_bytes(3)
-    async with AsyncClient(transport=transport, base_url="http://test") as client:
+    async with AsyncClient(transport=transport, base_url="http://127.0.0.1") as client:
         def files():return {"file":("lecture.wav",audio,"audio/wav")}
-        data={"recording_id":recording_id}
+        data={"recording_id":recording_id,"consent":"true"}
         failed=await client.post("/api/lectures/record",files=files(),data=data)
         assert failed.status_code==503
         assert (tmp_path / f"raw_live_{recording_id}.webm").read_bytes()==audio
@@ -163,3 +165,62 @@ async def test_cloud_write_failure_preserves_same_id_retry(monkeypatch, tmp_path
         assert recovered.status_code==200,recovered.text
         assert recovered.json()["lecture_id"]==recording_id
         assert len(await db.list_lectures())==1
+
+
+@pytest.mark.anyio
+async def test_ownership_consent_playback_and_deleted_status(monkeypatch, tmp_path):
+    from backend.app import main
+    from backend.app.private_recordings import LOCAL_OWNER
+    from unittest.mock import AsyncMock
+    import base64,uuid
+    # Remote or proxy-supplied loopback headers cannot bypass the closed default.
+    monkeypatch.setattr(main.settings,"PRIVATE_RECORDING_MODE","disabled")
+    transport=ASGITransport(app=app)
+    async with AsyncClient(transport=transport,base_url="http://127.0.0.1") as client:
+        assert (await client.get("/api/lectures")).status_code==403
+        assert (await client.post("/api/lectures/record",files={"file":("fixture.wav",generate_test_wav_bytes(3),"audio/wav")},data={"consent":"true"})).status_code==403
+        assert await db.list_lectures()==[]
+    monkeypatch.setattr(main.settings,"PRIVATE_RECORDING_MODE","local")
+    async with AsyncClient(transport=transport,base_url="http://127.0.0.1") as client:
+        def file():return {"file":("fixture.wav",generate_test_wav_bytes(3),"audio/wav")}
+        assert (await client.post("/api/lectures/record",files=file())).status_code==400
+        assert (await client.get("/api/lectures",headers={"x-forwarded-for":"198.51.100.1"})).status_code==403
+        assert (await client.post("/api/lectures/record",files=file(),data={"consent":"true"},headers={"origin":"https://untrusted.invalid"})).status_code==403
+        monkeypatch.setattr(main.settings,"GNANI_API_KEY","synthetic-provider-key")
+        mock=AsyncMock(side_effect=AssertionError("Must not send audio without separate consent"))
+        monkeypatch.setattr(main.gnani_client,"create_batch_job",mock)
+        response=await client.post("/api/lectures/record",files=file(),data={"consent":"true"})
+        assert response.status_code==200,response.text
+        lecture_id=response.json()["lecture_id"]
+        lec=await db.get_lecture(lecture_id)
+        assert lec["owner_id"]==LOCAL_OWNER and lec["consent_recorded_at"]
+        assert lec["status"]=="RECORDED" and not lec["provider_submitted"]
+        mock.assert_not_called()
+        assert (await client.get("/api/audio/"+lec["filename"])).status_code==200
+        # Raw and unowned legacy files cannot be served by path guessing.
+        assert (await client.get("/api/audio/raw_live_"+lecture_id+".webm")).status_code==404
+        legacy_id=str(uuid.uuid4())
+        await db.create_lecture({"id":legacy_id,"title":"Legacy synthetic","filename":legacy_id+".wav","audio_url":"/api/audio/"+legacy_id+".wav","status":"RECORDED"})
+        (tmp_path/(legacy_id+".wav")).write_bytes(generate_test_wav_bytes(3))
+        assert (await client.get("/api/lectures/"+legacy_id)).status_code==404
+        assert (await client.get("/api/audio/"+legacy_id+".wav")).status_code==404
+        assert (await client.delete("/api/lectures/"+legacy_id)).status_code==404
+        assert len((await client.get("/api/lectures")).json())==1
+        # Different configured owner cannot access this local record.
+        monkeypatch.setattr(main.settings,"PRIVATE_RECORDING_MODE","owner")
+        monkeypatch.setattr(main.settings,"PRIVATE_RECORDING_OWNER_ID",str(uuid.uuid4()))
+        monkeypatch.setattr(main.settings,"PRIVATE_RECORDING_TOKEN","SyntheticPrivatePassABC0123456789XYZ")
+        monkeypatch.setattr(main.settings,"PRIVATE_RECORDING_ORIGIN","https://private.invalid")
+        async with AsyncClient(transport=transport,base_url="https://private.invalid") as hosted:
+            assert (await hosted.get("/api/lectures")).status_code==401
+            auth={"Authorization":"Basic "+base64.b64encode(b"owner:SyntheticPrivatePassABC0123456789XYZ").decode()}
+            assert (await hosted.get("/api/lectures/"+lecture_id,headers=auth)).status_code==404
+            assert (await hosted.get("/api/audio/"+lec["filename"],headers=auth)).status_code==404
+            assert (await hosted.post("/api/lectures/record",files=file(),data={"consent":"true"},headers={**auth,"Origin":"https://untrusted.invalid"})).status_code==403
+        monkeypatch.setattr(main.settings,"PRIVATE_RECORDING_MODE","local")
+        await db.mark_provider_submission(lecture_id)
+        deleted=await client.delete("/api/lectures/"+lecture_id)
+        assert deleted.status_code==200 and deleted.json()["provider_deletion_verified"] is False
+        assert (await client.get("/api/audio/"+lec["filename"])).status_code==404
+        assert await db.get_lecture(lecture_id) is None
+        assert not (tmp_path/lec["filename"]).exists()

@@ -81,6 +81,8 @@ export interface ConfigStatus {
   gnani_model: string;
   supabase_configured: boolean;
   active_database: string;
+  local_deletion_available?: boolean;
+  recording_mode?: string;
   message?: string;
 }
 

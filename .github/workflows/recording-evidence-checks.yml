@@ -48,3 +48,5 @@ jobs:
           psql -v ON_ERROR_STOP=1 -f backend/supabase_schema.sql
           psql -v ON_ERROR_STOP=1 -f backend/migrations/20270101_atomic_transcription.sql
           psql -v ON_ERROR_STOP=1 -f backend/tests/sql/transcription.sql
+          psql -v ON_ERROR_STOP=1 -f backend/migrations/20270102_private_recording_ownership.sql
+          psql -v ON_ERROR_STOP=1 -f backend/tests/sql/private_recording.sql

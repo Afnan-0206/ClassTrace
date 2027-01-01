@@ -5,12 +5,15 @@ import uuid
 from pathlib import Path
 
 
-def delete_local_recording(db_path: Path, audio_dir: Path, lecture_id: str) -> bool:
+def delete_local_recording(db_path: Path, audio_dir: Path, lecture_id: str, owner_id: str | None = None) -> bool:
     lecture_id = str(uuid.UUID(lecture_id))
     connection = sqlite3.connect(db_path)
     try:
         with connection:
-            row = connection.execute("SELECT filename,status FROM lectures WHERE id=?", (lecture_id,)).fetchone()
+            connection.execute("BEGIN IMMEDIATE")
+            row = connection.execute("SELECT filename,status,owner_id FROM lectures WHERE id=?", (lecture_id,)).fetchone()
+            if row and owner_id is not None and row[2] != owner_id:
+                return False
             if not row:
                 return False
             if row[1] in ("PENDING", "PROCESSING"):
@@ -41,4 +44,4 @@ if __name__ == "__main__":
         parser.error("This workflow is local-only; do not operate on a configured cloud database.")
     if not (STORAGE_DIR / "classtrace.db").is_file():
         parser.error("Local database not found.")
-    print("Deleted." if delete_local_recording(STORAGE_DIR / "classtrace.db", AUDIO_STORAGE_DIR, args.lecture_id) else "Recording not found.")
+    print("Local storage deleted; any provider or backup copies are not verified deleted." if delete_local_recording(STORAGE_DIR / "classtrace.db", AUDIO_STORAGE_DIR, args.lecture_id) else "Recording not found.")
