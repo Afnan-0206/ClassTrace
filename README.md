@@ -196,3 +196,9 @@ Gnani ai/
 2. **Slide Visual OCR Integration:** Future iterations could correlate chalkboard handwriting or presentation slides with the audio timestamps for multimodal retrieval.
 3. **Multi-Speaker Diarization:** Enhancing Gnani STT speaker labels to automatically separate teacher explanations from student classroom questions.
 
+
+### Recording, evidence and retention
+
+Get permission from the lecturer and anyone captured before enabling the microphone. Browser captions are optional, may use the browser provider, and are a preview only; they are never stored as verified source speech. With Gnani credentials, saved audio is sent to the configured transcription provider. The library distinguishes audio-only (`RECORDED`), transcribing (`PROCESSING`), available (`COMPLETED`) and failed (`FAILED`); search only uses completed source transcripts. Retry an interrupted upload from the same retained recording or download the backup before closing the browser. The backend recognizes a repeat of the same recording ID and bytes.
+
+Local recordings are retained until the operator deletes them. Stop the local API, use the lecture ID copied from its library menu, and run `python -m backend.scripts.delete_local_recording LECTURE_UUID --confirm` from the project root to remove the audio, local transcript, embeddings and processing job rows. Do not expose destructive endpoints without an authentication and ownership design. This command does not erase externally submitted copies or configured Supabase records; a separate authenticated cloud retention/deletion workflow and the provider's retention terms must be reviewed before storing real lectures in a hosted environment.

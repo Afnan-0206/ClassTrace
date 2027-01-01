@@ -18,6 +18,11 @@ logger = logging.getLogger("classtrace.db")
 LOCAL_DB_PATH = STORAGE_DIR / "classtrace.db"
 
 
+def is_status_placeholder(segment):
+    text = segment.get("transcript", "")
+    return text.startswith("Live lecture recording of ") and text.endswith(". Audio captured and stored successfully.")
+
+
 class DatabaseAdapter:
     def __init__(self):
         self.use_supabase = settings.is_supabase_configured
@@ -133,7 +138,8 @@ class DatabaseAdapter:
                 res = self.supabase_client.table("lectures").insert(record).execute()
                 return res.data[0] if res.data else record
             except Exception as e:
-                logger.error(f"Supabase create_lecture failed: {e}. Writing to local database.")
+                logger.error("Supabase create_lecture failed.")
+                raise
 
         conn = self._get_sqlite_conn()
         cursor = conn.cursor()
@@ -160,7 +166,7 @@ class DatabaseAdapter:
     ) -> bool:
         now = datetime.now(timezone.utc).isoformat()
         updates = {"status": status, "updated_at": now}
-        if error_message is not None:
+        if error_message is not None or status == "COMPLETED":
             updates["error_message"] = error_message
         if duration_seconds is not None:
             updates["duration_seconds"] = duration_seconds
@@ -179,7 +185,7 @@ class DatabaseAdapter:
         set_clauses = ["status = ?", "updated_at = ?"]
         params = [status, now]
 
-        if error_message is not None:
+        if error_message is not None or status == "COMPLETED":
             set_clauses.append("error_message = ?")
             params.append(error_message)
         if duration_seconds is not None:
@@ -211,7 +217,7 @@ class DatabaseAdapter:
         conn = self._get_sqlite_conn()
         cursor = conn.cursor()
         cursor.execute("""
-            SELECT l.*, COUNT(s.id) as segment_count
+            SELECT l.*, COUNT(CASE WHEN NOT (s.transcript LIKE 'Live lecture recording of %' AND s.transcript LIKE '%. Audio captured and stored successfully.') THEN s.id END) as segment_count
             FROM lectures l
             LEFT JOIN transcript_segments s ON l.id = s.lecture_id
             GROUP BY l.id
@@ -228,7 +234,7 @@ class DatabaseAdapter:
                 if res.data:
                     lec = res.data[0]
                     seg_res = self.supabase_client.table("transcript_segments").select("*").eq("lecture_id", lecture_id).order("sequence_order").execute()
-                    lec["segments"] = seg_res.data or []
+                    lec["segments"] = [seg for seg in (seg_res.data or []) if not is_status_placeholder(seg)]
                     lec["segment_count"] = len(lec["segments"])
                     return lec
             except Exception as e:
@@ -244,7 +250,7 @@ class DatabaseAdapter:
 
         lec = dict(row)
         cursor.execute("SELECT * FROM transcript_segments WHERE lecture_id = ? ORDER BY sequence_order ASC", (lecture_id,))
-        lec["segments"] = [dict(s) for s in cursor.fetchall()]
+        lec["segments"] = [dict(s) for s in cursor.fetchall() if not is_status_placeholder(dict(s))]
         lec["segment_count"] = len(lec["segments"])
         conn.close()
         return lec
@@ -290,6 +296,27 @@ class DatabaseAdapter:
         conn.close()
         return records
 
+    async def replace_transcript_segments(self, lecture_id: str, segments: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        """Replace previous transcript and index records rather than appending duplicates."""
+        if self.use_supabase and self.supabase_client:
+            self.supabase_client.table("lecture_embeddings").delete().eq("lecture_id", lecture_id).execute()
+            self.supabase_client.table("transcript_segments").delete().eq("lecture_id", lecture_id).execute()
+            return await self.save_transcript_segments(lecture_id, segments)
+        records = [{"id": str(uuid.uuid4()), "lecture_id": lecture_id, "start_time": seg["start_time"],
+                    "end_time": seg["end_time"], "transcript": seg["transcript"],
+                    "speaker": seg["speaker"], "sequence_order": i} for i, seg in enumerate(segments)]
+        conn = self._get_sqlite_conn()
+        try:
+            with conn:
+                conn.execute("DELETE FROM lecture_embeddings WHERE lecture_id = ?", (lecture_id,))
+                conn.execute("DELETE FROM transcript_segments WHERE lecture_id = ?", (lecture_id,))
+                conn.executemany("""INSERT INTO transcript_segments
+                    (id, lecture_id, start_time, end_time, transcript, speaker, sequence_order)
+                    VALUES (:id,:lecture_id,:start_time,:end_time,:transcript,:speaker,:sequence_order)""", records)
+        finally:
+            conn.close()
+        return records
+
     async def save_embeddings(self, embeddings_data: List[Dict[str, Any]]):
         """Store segment embeddings (JSON format for SQLite / vector for pgvector)."""
         now = datetime.now(timezone.utc).isoformat()
@@ -322,7 +349,7 @@ class DatabaseAdapter:
                 SELECT s.*, l.title as lecture_title, l.audio_url
                 FROM transcript_segments s
                 JOIN lectures l ON s.lecture_id = l.id
-                WHERE s.lecture_id = ?
+                WHERE s.lecture_id = ? AND l.status = 'COMPLETED'
                 ORDER BY s.sequence_order ASC
             """, (lecture_id,))
         else:
@@ -336,7 +363,7 @@ class DatabaseAdapter:
 
         rows = [dict(r) for r in cursor.fetchall()]
         conn.close()
-        return rows
+        return [row for row in rows if not is_status_placeholder(row)]
 
     # ------------------ PROCESSING JOBS ------------------
 

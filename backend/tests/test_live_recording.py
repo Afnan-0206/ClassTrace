@@ -31,68 +31,113 @@ def generate_test_wav_bytes(duration_seconds: float = 2.0, sample_rate: int = 16
     return buf.getvalue()
 
 
+@pytest.fixture(autouse=True)
+def local_only(monkeypatch, tmp_path):
+    from backend.app import main, database
+    monkeypatch.setattr(main, "AUDIO_STORAGE_DIR", tmp_path)
+    monkeypatch.setattr(database, "LOCAL_DB_PATH", tmp_path / "test.db")
+    monkeypatch.setattr(main.settings, "GNANI_API_KEY", "")
+    monkeypatch.setattr(db, "use_supabase", False)
+    db._init_sqlite()
+
+@pytest.fixture
+def anyio_backend(): return "asyncio"
+
+
 @pytest.mark.anyio
 async def test_live_class_recording_pipeline():
+    import uuid
     transport = ASGITransport(app=app)
     async with AsyncClient(transport=transport, base_url="http://test") as client:
-        wav_bytes = generate_test_wav_bytes(duration_seconds=3.0)
+        audio = generate_test_wav_bytes(3.0)
+        recording_id = str(uuid.uuid4())
+        data = {"title":"Synthetic lecture", "recording_id": recording_id}
+        def files(): return {"file":("lecture.wav", audio, "audio/wav")}
+        response = await client.post("/api/lectures/record", files=files(), data=data)
+        assert response.status_code == 200, response.text
+        lec = response.json()["lecture"]
+        assert lec["status"] == "RECORDED"
+        assert lec["segment_count"] == 0
+        assert await db.get_all_segments(recording_id) == []
+        search = await client.post("/api/search/text", json={"query":"lecture", "lecture_id":recording_id})
+        assert search.status_code == 200
+        assert search.json()["has_sufficient_evidence"] is False
+        # Repeated save retains the same identifier and audio, not another recording.
+        again = await client.post("/api/lectures/record", files=files(), data=data)
+        assert again.status_code == 200
+        assert again.json()["lecture_id"] == recording_id
+        assert len(await db.list_lectures()) == 1
 
-        live_segments = [
-            {
-                "start_time": 0.0,
-                "end_time": 1.5,
-                "transcript": "Aaj hum dynamic programming me memoization table seekhenge.",
-                "speaker": "Teacher",
-            },
-            {
-                "start_time": 1.5,
-                "end_time": 3.0,
-                "transcript": "Subproblems ko cache karne se recursive calls exponential se linear time ho jaate hain.",
-                "speaker": "Teacher",
-            },
-        ]
 
-        files = {
-            "file": ("live_class_lecture.wav", wav_bytes, "audio/wav")
-        }
-        data = {
-            "title": "DSA Live: Dynamic Programming & Memoization",
-            "language_code": "indic-auto",
-            "segments_json": json.dumps(live_segments),
-        }
+@pytest.mark.anyio
+async def test_browser_captions_unverified_and_invalid_timestamps():
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        def files(): return {"file":("lecture.wav", generate_test_wav_bytes(3), "audio/wav")}
+        segment = {"start_time":0, "end_time":2.5,"transcript":"Synthetic browser caption","speaker":"Unverified"}
+        accepted = await client.post("/api/lectures/record", files=files(), data={"segments_json":json.dumps([segment])})
+        assert accepted.status_code == 200,accepted.text
+        assert accepted.json()["lecture"]["segment_count"] == 0
+        assert await db.get_all_segments(accepted.json()["lecture_id"]) == []
+        for invalid in [{**segment,"end_time":30},{**segment,"start_time":True},{**segment,"transcript":""}]:
+            response = await client.post("/api/lectures/record", files=files(), data={"segments_json":json.dumps([invalid])})
+            assert response.status_code == 422,response.text
+        assert len(await db.list_lectures()) == 1
 
-        response = await client.post("/api/lectures/record", files=files, data=data)
-        assert response.status_code == 200, f"Recording failed: {response.text}"
 
-        res_json = response.json()
-        assert res_json["success"] is True
-        lecture = res_json["lecture"]
-        lecture_id = lecture["id"]
+@pytest.mark.anyio
+async def test_batch_replaces_existing_transcripts():
+    from backend.app import main
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        response = await client.post("/api/lectures/record", files={"file":("lecture.wav",generate_test_wav_bytes(3),"audio/wav")})
+        lecture_id = response.json()["lecture_id"]
+        segment = {"start_time":0.0,"end_time":1.0,"transcript":"Synthetic source sentence","speaker":"Unidentified"}
+        await db.replace_transcript_segments(lecture_id, [segment])
+        await db.replace_transcript_segments(lecture_id, [segment])
+        await db.update_lecture_status(lecture_id,"COMPLETED")
+        rows = await db.get_all_segments(lecture_id)
+        assert len(rows) == 1 and rows[0]["transcript"] == segment["transcript"]
+        await db.replace_transcript_segments(lecture_id,[{**segment,"transcript":"Live lecture recording of Demo. Audio captured and stored successfully."}])
+        assert await db.get_all_segments(lecture_id) == []
 
-        assert lecture["title"] == "DSA Live: Dynamic Programming & Memoization"
-        assert lecture["status"] == "COMPLETED"
-        assert lecture["duration_seconds"] > 0
-        assert lecture["segment_count"] == 2
 
-        # Verify segments exist in database
-        saved_segs = await db.get_all_segments(lecture_id)
-        assert len(saved_segs) == 2
-        assert "memoization" in saved_segs[0]["transcript"].lower()
+@pytest.mark.anyio
+async def test_delete_local_recording(local_only, tmp_path):
+    from backend.scripts.delete_local_recording import delete_local_recording
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        response = await client.post("/api/lectures/record", files={"file":("lecture.wav",generate_test_wav_bytes(3),"audio/wav")})
+        lecture_id = response.json()["lecture_id"]
+        assert delete_local_recording(tmp_path / "test.db", tmp_path, lecture_id)
+        assert await db.get_lecture(lecture_id) is None
+        assert not (tmp_path / f"{lecture_id}.wav").exists()
+        assert not (tmp_path / f"raw_live_{lecture_id}.webm").exists()
 
-        # Verify that questions can immediately search and find this newly recorded class
-        search_res = await client.post(
-            "/api/search/text",
-            json={
-                "query": "Sir ne memoization table ke baare me kya bataya?",
-                "lecture_id": lecture_id,
-                "limit": 3,
-            },
-        )
-        assert search_res.status_code == 200
-        search_data = search_res.json()
-        assert search_data["success"] is True
-        assert len(search_data["results"]) > 0
-        top_match = search_data["results"][0]
-        assert "memoization" in top_match["transcript"].lower()
-        assert top_match["start_time"] == 0.0
 
+@pytest.mark.anyio
+async def test_mock_batch_ready_and_failure(monkeypatch, tmp_path):
+    from unittest.mock import AsyncMock
+    from backend.app import main
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        response = await client.post("/api/lectures/record", files={"file":("lecture.wav",generate_test_wav_bytes(3),"audio/wav")})
+    lecture_id = response.json()["lecture_id"]
+    path = str(tmp_path / f"{lecture_id}.wav")
+    async def no_sleep(_): return None
+    monkeypatch.setattr(main.asyncio,"sleep",no_sleep)
+    monkeypatch.setattr(main.gnani_client,"create_batch_job",AsyncMock(return_value="synthetic-job"))
+    monkeypatch.setattr(main.gnani_client,"start_batch_job",AsyncMock())
+    monkeypatch.setattr(main.gnani_client,"get_batch_job_status",AsyncMock(return_value={"status":"COMPLETED"}))
+    monkeypatch.setattr(main.gnani_client,"get_batch_job_files",AsyncMock(return_value=[{"transcript_url":"https://example.invalid/transcript"}]))
+    transcript = AsyncMock(return_value={"segments":[{"start_time":0,"end_time":1,"transcript":"Synthetic verified provider text","speaker":"Unknown"}]})
+    monkeypatch.setattr(main.gnani_client,"fetch_transcript_from_url",transcript)
+    await db.update_lecture_status(lecture_id,"PROCESSING")
+    await main.process_batch_transcription(lecture_id,path,f"{lecture_id}.wav")
+    await main.process_batch_transcription(lecture_id,path,f"{lecture_id}.wav")
+    assert (await db.get_lecture(lecture_id))["status"] == "COMPLETED"
+    assert len(await db.get_all_segments(lecture_id)) == 1
+    transcript.return_value = {"segments":[]}
+    await main.process_batch_transcription(lecture_id,path,f"{lecture_id}.wav")
+    assert (await db.get_lecture(lecture_id))["status"] == "FAILED"
+    assert await db.get_all_segments(lecture_id) == []

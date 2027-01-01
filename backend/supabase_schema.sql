@@ -15,7 +15,7 @@ CREATE TABLE IF NOT EXISTS public.lectures (
     audio_url TEXT NOT NULL,
     duration_seconds NUMERIC(10, 2) DEFAULT 0.0,
     file_size_bytes BIGINT DEFAULT 0,
-    status TEXT NOT NULL DEFAULT 'PENDING' CHECK (status IN ('PENDING', 'PROCESSING', 'COMPLETED', 'FAILED')),
+    status TEXT NOT NULL DEFAULT 'PENDING' CHECK (status IN ('PENDING', 'RECORDED', 'PROCESSING', 'COMPLETED', 'FAILED')),
     language_detected TEXT,
     error_message TEXT,
     created_at TIMESTAMPTZ NOT NULL DEFAULT timezone('utc'::text, now()),
@@ -128,3 +128,7 @@ CREATE POLICY "Allow public read access to processing jobs"
 
 -- Backend Service Role has full write access via service_role key
 
+
+-- Existing installations must permit saved audio without a transcript.
+ALTER TABLE public.lectures DROP CONSTRAINT IF EXISTS lectures_status_check;
+ALTER TABLE public.lectures ADD CONSTRAINT lectures_status_check CHECK (status IN ('PENDING', 'RECORDED', 'PROCESSING', 'COMPLETED', 'FAILED'));

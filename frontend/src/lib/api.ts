@@ -92,12 +92,14 @@ export async function recordLiveLecture(
   audioBlob: Blob,
   title: string,
   languageCode: string = 'indic-auto',
-  segments?: Array<{ start_time: number; end_time: number; transcript: string; speaker?: string }>
+  segments?: Array<{ start_time: number; end_time: number; transcript: string; speaker?: string }>,
+  recordingId?: string
 ): Promise<{ success: boolean; lecture: Lecture; message: string }> {
   const formData = new FormData();
   formData.append('file', audioBlob, 'live_classroom_recording.webm');
   formData.append('title', title);
   formData.append('language_code', languageCode);
+  if (recordingId) formData.append('recording_id', recordingId);
   if (segments && segments.length > 0) {
     formData.append('segments_json', JSON.stringify(segments));
   }

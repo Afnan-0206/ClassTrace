@@ -264,6 +264,9 @@ export const LectureSidebar: React.FC<LectureSidebarProps> = ({
                   </div>
                 </div>
 
+                <p className="mt-1.5 pl-1.5 text-[11px] text-white/65">
+                  {lec.status === 'RECORDED' ? 'Audio stored · transcript unavailable' : isProcessing ? 'Transcribing audio' : isFailed ? 'Transcription failed' : lec.segment_count ? 'Transcript available' : 'Transcript unavailable'}
+                </p>
                 {/* Sub-meta */}
                 <div className="mt-2 flex items-center justify-between text-[10px] text-white/50 font-mono pl-1.5">
                   <span className="flex items-center gap-1">

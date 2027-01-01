@@ -30,7 +30,7 @@ export interface Lecture {
   audio_url: string;
   duration_seconds: number;
   file_size_bytes: number;
-  status: 'PENDING' | 'PROCESSING' | 'COMPLETED' | 'FAILED';
+  status: 'PENDING' | 'RECORDED' | 'PROCESSING' | 'COMPLETED' | 'FAILED';
   language_detected?: string;
   error_message?: string;
   segment_count: number;

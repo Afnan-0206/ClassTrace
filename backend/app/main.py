@@ -12,6 +12,7 @@ import os
 import uuid
 import logging
 import asyncio
+import math
 from pathlib import Path
 from typing import Optional, List
 
@@ -288,8 +289,12 @@ async def process_batch_transcription(lecture_id: str, local_audio_path: str, fi
                 "speaker": "Teacher"
             }]
 
-        # 6. Save transcript segments to database
-        saved_segments = await db.save_transcript_segments(lecture_id, segments)
+        # 6. Validate genuine provider-sourced text; never index a status placeholder.
+        duration = audio_processor.get_audio_duration(local_audio_path)
+        segments = validate_recording_segments(segments, duration)
+        if not segments:
+            raise GnaniAPIError("Transcription returned no usable speech.")
+        saved_segments = await db.replace_transcript_segments(lecture_id, segments)
 
         # 7. Compute multilingual dense embeddings for semantic search
         texts = [s["transcript"] for s in saved_segments]
@@ -306,12 +311,12 @@ async def process_batch_transcription(lecture_id: str, local_audio_path: str, fi
         logger.info(f"Lecture {lecture_id} successfully transcribed with Gnani AI.")
 
     except GnaniConfigurationError as exc:
-        msg = f"Gnani AI Configuration Error: {str(exc)}"
+        msg = "Transcription provider is not configured. Audio remains saved."
         logger.error(msg)
         await db.update_lecture_status(lecture_id, status="FAILED", error_message=msg)
         await db.create_or_update_job(job_id, lecture_id, "FAILED", msg, progress=0)
     except Exception as exc:
-        msg = f"Transcription pipeline failed: {str(exc)}"
+        msg = "Transcription failed. Audio remains saved; no verified transcript is available."
         logger.error(msg)
         await db.update_lecture_status(lecture_id, status="FAILED", error_message=msg)
         await db.create_or_update_job(job_id, lecture_id, "FAILED", msg, progress=0)
@@ -412,102 +417,97 @@ async def upload_lecture(
     }
 
 
+def validate_recording_segments(raw, duration):
+    """Validate captions without trusting them as source speech."""
+    if not isinstance(raw, list) or len(raw) > 5000:
+        raise ValueError("Invalid segment list")
+    clean = []
+    for segment in raw:
+        if not isinstance(segment, dict):
+            raise ValueError("Invalid segment")
+        start, end = segment.get("start_time"), segment.get("end_time")
+        text = segment.get("transcript")
+        if (type(start) not in (int, float) or type(end) not in (int, float)
+            or not math.isfinite(start) or not math.isfinite(end)
+            or not 0 <= start < end <= duration + 0.05
+            or not isinstance(text, str) or not text.strip() or len(text) > 10000):
+            raise ValueError("Invalid segment timestamp or text")
+        speaker = segment.get("speaker")
+        if speaker is not None and (not isinstance(speaker, str) or len(speaker) > 100):
+            raise ValueError("Invalid segment speaker")
+        clean.append({"start_time": start, "end_time": min(end, duration),
+                      "transcript": text.strip(), "speaker": speaker or "Unidentified speaker"})
+    return clean
+
+
 @app.post("/api/lectures/record")
 async def record_live_lecture(
     background_tasks: BackgroundTasks,
     file: UploadFile = File(...),
     title: Optional[str] = Form(None),
     language_code: Optional[str] = Form("indic-auto"),
-    segments_json: Optional[str] = Form(None)
+    segments_json: Optional[str] = Form(None),
+    recording_id: Optional[str] = Form(None),
 ):
-    """
-    Accepts student recorded live classroom audio.
-    Saves audio, standardizes to 16kHz WAV with FFmpeg, extracts duration and peaks,
-    indexes captured live segments (with semantic vector embeddings) for immediate search,
-    and dispatches Gnani Batch STT if configured.
-    """
-    contents = await file.read()
-    file_size = len(contents)
-    if file_size < 100:
+    """Store audio independently from transcription. Browser captions are not evidence."""
+    limit = settings.MAX_UPLOAD_SIZE_MB * 1024 * 1024
+    contents = await file.read(limit + 1)
+    if len(contents) > limit:
+        raise HTTPException(status_code=413, detail="Recording exceeds upload limit.")
+    if len(contents) < 100:
         raise HTTPException(status_code=400, detail="Recording is empty or too short.")
-
-    lecture_id = str(uuid.uuid4())
-    now_str = datetime.now().strftime("%d %b %Y, %I:%M %p")
-    lecture_title = (title or f"Live Class Recording - {now_str}").strip()
-
-    # 1. Save raw audio
+    try:
+        lecture_id = str(uuid.UUID(recording_id)) if recording_id else str(uuid.uuid4())
+    except ValueError:
+        raise HTTPException(status_code=422, detail="Invalid recording identifier.")
+    lecture_title = (title or f"Live Class Recording - {datetime.now():%d %b %Y, %I:%M %p}").strip()
+    if not lecture_title or len(lecture_title) > 200:
+        raise HTTPException(status_code=422, detail="Lecture title must contain 1–200 characters.")
     raw_filename = f"raw_live_{lecture_id}.webm"
     raw_path = AUDIO_STORAGE_DIR / raw_filename
-    with open(raw_path, "wb") as f:
-        f.write(contents)
-
-    # 2. Standardize to 16kHz WAV using FFmpeg
+    existing = await db.get_lecture(lecture_id)
+    if existing:
+        if raw_path.exists() and raw_path.read_bytes() == contents:
+            return {"success": True, "lecture_id": lecture_id, "message": "Recording already saved.", "lecture": existing}
+        raise HTTPException(status_code=409, detail="Recording identifier already used.")
     std_filename = f"{lecture_id}.wav"
     std_path = AUDIO_STORAGE_DIR / std_filename
     try:
+        with raw_path.open("xb") as handle:
+            handle.write(contents)
+    except FileExistsError:
+        raise HTTPException(status_code=409, detail="An upload is already being saved. Retry shortly.")
+    try:
         audio_processor.convert_to_standard_wav(str(raw_path), str(std_path))
         duration = audio_processor.get_audio_duration(str(std_path))
-    except Exception as e:
-        logger.warning(f"FFmpeg conversion on live audio: {e}. Keeping raw recording.")
-        std_path = raw_path
-        std_filename = raw_filename
-        duration = 0.0
-
-    # 3. Create lecture record in database
+        if not math.isfinite(duration) or duration <= 0:
+            raise ValueError("Recording has no duration")
+        if segments_json:
+            if len(segments_json) > 2_000_000:
+                raise ValueError("Caption payload too large")
+            validate_recording_segments(json.loads(segments_json), duration)
+    except Exception:
+        raw_path.unlink(missing_ok=True)
+        std_path.unlink(missing_ok=True)
+        raise HTTPException(status_code=422, detail="Recording could not be decoded or captions were invalid. Your local backup is safe.")
     record = {
-        "id": lecture_id,
-        "title": lecture_title,
-        "filename": std_filename,
-        "audio_url": f"/api/audio/{std_filename}",
-        "duration_seconds": duration,
-        "file_size_bytes": file_size,
-        "status": "COMPLETED",
-        "error_message": None,
+        "id": lecture_id, "title": lecture_title, "filename": std_filename,
+        "audio_url": f"/api/audio/{std_filename}", "duration_seconds": duration,
+        "file_size_bytes": len(contents),
+        "status": "PROCESSING" if settings.is_gnani_configured else "RECORDED",
+        "error_message": None if settings.is_gnani_configured else "Audio saved; transcription provider is not configured.",
         "language_detected": language_code or "indic-auto"
     }
-    created_lecture = await db.create_lecture(record)
-
-    # 4. If live captured segments were sent, index them immediately!
-    live_segments = []
-    if segments_json:
-        try:
-            parsed = json.loads(segments_json)
-            if isinstance(parsed, list):
-                live_segments = parsed
-        except Exception as e:
-            logger.warning(f"Failed to parse segments_json: {e}")
-
-    # Fallback single segment if no live segments were captured but duration > 0
-    if not live_segments and duration > 0:
-        live_segments = [{
-            "start_time": 0.0,
-            "end_time": duration,
-            "transcript": f"Live lecture recording of {lecture_title}. Audio captured and stored successfully.",
-            "speaker": "Teacher"
-        }]
-
-    if live_segments:
-        saved_segments = await db.save_transcript_segments(lecture_id, live_segments)
-        # Compute embeddings for instant semantic search
-        texts = [s["transcript"] for s in saved_segments]
-        embeddings = retrieval_engine.compute_embeddings_batch(texts)
-        embeddings_to_save = [
-            {"segment_id": s["id"], "lecture_id": lecture_id, "embedding": emb}
-            for s, emb in zip(saved_segments, embeddings)
-        ]
-        await db.save_embeddings(embeddings_to_save)
-        created_lecture["segment_count"] = len(saved_segments)
-
-    # 5. If Gnani is configured, dispatch full batch transcription in background for multi-speaker diarization
+    try:
+        created_lecture = await db.create_lecture(record)
+    except Exception:
+        raw_path.unlink(missing_ok=True)
+        std_path.unlink(missing_ok=True)
+        raise HTTPException(status_code=503, detail="Recording could not be saved. Retry your local backup.")
+    created_lecture["segment_count"] = 0
     if settings.is_gnani_configured:
         background_tasks.add_task(process_batch_transcription, lecture_id, str(std_path), std_filename, language_code)
-
-    return {
-        "success": True,
-        "lecture_id": lecture_id,
-        "message": "Live lecture recording saved and stored successfully.",
-        "lecture": created_lecture
-    }
+    return {"success": True, "lecture_id": lecture_id, "message": "Recording saved.", "lecture": created_lecture}
 
 
 # ------------------ RETRIEVAL ENGINE (SEARCH) ------------------

@@ -34,6 +34,11 @@ export const LiveClassRecorderModal: React.FC<LiveClassRecorderModalProps> = ({
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [liveSegments, setLiveSegments] = useState<LiveSegment[]>([]);
   const [interimText, setInterimText] = useState('');
+  const [consent, setConsent] = useState(false);
+  const [captionsEnabled, setCaptionsEnabled] = useState(false);
+  const recordingIdRef = useRef<string>('');
+  const elapsedRef = useRef(0);
+  useEffect(() => { elapsedRef.current = elapsedSeconds; }, [elapsedSeconds]);
   const [recordedBlob, setRecordedBlob] = useState<Blob | null>(null);
 
   const recorderRef = useRef<AudioRecorder | null>(null);
@@ -89,7 +94,7 @@ export const LiveClassRecorderModal: React.FC<LiveClassRecorderModalProps> = ({
       recognition.interimResults = true;
       recognition.lang = languageCode === 'indic-auto' ? 'hi-IN' : languageCode;
 
-      segmentStartTimeRef.current = elapsedSeconds;
+      segmentStartTimeRef.current = elapsedRef.current;
 
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       recognition.onresult = (event: any) => {
@@ -100,17 +105,17 @@ export const LiveClassRecorderModal: React.FC<LiveClassRecorderModalProps> = ({
             const finalClean = trans.trim();
             if (finalClean) {
               const segStart = segmentStartTimeRef.current;
-              const segEnd = Math.max(segStart + 1.0, elapsedSeconds);
+              const segEnd = Math.max(segStart + 0.1, elapsedRef.current);
               setLiveSegments((prev) => [
                 ...prev,
                 {
                   start_time: Math.round(segStart * 10) / 10,
                   end_time: Math.round(segEnd * 10) / 10,
                   transcript: finalClean,
-                  speaker: 'Teacher',
+                  speaker: 'Unverified browser caption',
                 },
               ]);
-              segmentStartTimeRef.current = elapsedSeconds;
+              segmentStartTimeRef.current = elapsedRef.current;
             }
           } else {
             interim += trans;
@@ -128,7 +133,7 @@ export const LiveClassRecorderModal: React.FC<LiveClassRecorderModalProps> = ({
     } catch {
       // Non-fatal
     }
-  }, [languageCode, elapsedSeconds]);
+  }, [languageCode]);
 
   // Audio level visualizer canvas animation
   useEffect(() => {
@@ -171,6 +176,9 @@ export const LiveClassRecorderModal: React.FC<LiveClassRecorderModalProps> = ({
   }, [isRecording, isPaused, audioLevel]);
 
   const handleStartLiveRecording = async () => {
+    if (!consent || recordedBlob || isSaving) return;
+    recordingIdRef.current = crypto.randomUUID();
+    elapsedRef.current = 0;
     setErrorMsg(null);
     setLiveSegments([]);
     setInterimText('');
@@ -192,7 +200,7 @@ export const LiveClassRecorderModal: React.FC<LiveClassRecorderModalProps> = ({
         setElapsedSeconds((prev) => prev + 1);
       }, 1000);
 
-      startSpeechRecognition();
+      if (captionsEnabled) startSpeechRecognition();
     } catch (err: unknown) {
       const error = err as Error;
       setErrorMsg(error.message || 'Microphone access denied. Please allow microphone permissions.');
@@ -202,6 +210,7 @@ export const LiveClassRecorderModal: React.FC<LiveClassRecorderModalProps> = ({
 
   const handlePauseRecording = () => {
     if (!isRecording) return;
+    recorderRef.current?.pause();
     setIsPaused(true);
     if (timerRef.current) {
       clearInterval(timerRef.current);
@@ -212,41 +221,48 @@ export const LiveClassRecorderModal: React.FC<LiveClassRecorderModalProps> = ({
 
   const handleResumeRecording = () => {
     if (!isRecording) return;
+    recorderRef.current?.resume();
     setIsPaused(false);
     timerRef.current = setInterval(() => {
       setElapsedSeconds((prev) => prev + 1);
     }, 1000);
-    startSpeechRecognition();
+    if (captionsEnabled) startSpeechRecognition();
+  };
+
+  const saveRecording = async (blob: Blob) => {
+    setIsSaving(true);
+    setErrorMsg(null);
+    try {
+      const finalTitle = title.trim() || `Live Lecture - ${new Date().toLocaleDateString('en-IN')}`;
+      // Browser captions are a preview only and never submitted as verified source speech.
+      const response = await recordLiveLecture(blob, finalTitle, languageCode, undefined, recordingIdRef.current);
+      setRecordedBlob(null);
+      setConsent(false);
+      onRecordSuccess(response.lecture);
+      onClose();
+    } catch {
+      setErrorMsg('Recording is still on this device. Retry saving or download your backup before closing.');
+    } finally {
+      setIsSaving(false);
+      setAudioLevel(0);
+    }
   };
 
   const handleFinishAndSave = async () => {
     if (!recorderRef.current || !isRecording) return;
-
-    if (timerRef.current) {
-      clearInterval(timerRef.current);
-      timerRef.current = null;
-    }
+    if (timerRef.current) clearInterval(timerRef.current);
+    timerRef.current = null;
     stopSpeechRecognition();
-
     setIsRecording(false);
+    setIsPaused(false);
     setIsSaving(true);
-    setErrorMsg(null);
-
     try {
       const blob = await recorderRef.current.stop();
       setRecordedBlob(blob);
-
-      const finalTitle = title.trim() || `Live Lecture - ${new Date().toLocaleDateString('en-IN')}`;
-      const response = await recordLiveLecture(blob, finalTitle, languageCode, liveSegments);
-
-      onRecordSuccess(response.lecture);
-      onClose();
-    } catch (err: unknown) {
-      const error = err as Error;
-      setErrorMsg(error.message || 'Failed to save live classroom recording.');
-    } finally {
+      await saveRecording(blob);
+    } catch {
+      setErrorMsg('Recording could not be finalized. Check microphone access before trying again.');
       setIsSaving(false);
-      setAudioLevel(0);
     }
   };
 
@@ -259,9 +275,14 @@ export const LiveClassRecorderModal: React.FC<LiveClassRecorderModalProps> = ({
     document.body.appendChild(a);
     a.click();
     document.body.removeChild(a);
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
   };
 
   const handleDiscard = () => {
+    if (isSaving) return;
+    if ((recordedBlob || isRecording) && !window.confirm('Discard this unsaved recording? Download a backup first if you need it.')) return;
+    setRecordedBlob(null);
+    setConsent(false);
     if (timerRef.current) clearInterval(timerRef.current);
     if (recorderRef.current && isRecording) {
       recorderRef.current.stop().catch(() => {});
@@ -284,7 +305,7 @@ export const LiveClassRecorderModal: React.FC<LiveClassRecorderModalProps> = ({
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/85 backdrop-blur-md p-4 animate-fade-in">
-      <div className="relative w-full max-w-xl rounded-2xl border border-slate-800 bg-slate-950 p-5 sm:p-6 shadow-2xl overflow-hidden flex flex-col">
+      <div role="dialog" aria-modal="true" aria-labelledby="live-record-title" className="relative w-full max-w-xl rounded-2xl border border-slate-800 bg-slate-950 p-5 sm:p-6 shadow-2xl max-h-[calc(100dvh-2rem)] overflow-y-auto flex flex-col">
         {/* Close Button */}
         <button
           type="button"
@@ -303,15 +324,22 @@ export const LiveClassRecorderModal: React.FC<LiveClassRecorderModalProps> = ({
               <span className={`animate-ping absolute inline-flex h-full w-full rounded-full ${isRecording && !isPaused ? 'bg-rose-400 opacity-75' : 'bg-slate-500 opacity-20'}`} />
               <span className={`relative inline-flex rounded-full h-3 w-3 ${isRecording && !isPaused ? 'bg-rose-500' : 'bg-slate-600'}`} />
             </span>
-            <h2 className="text-base font-semibold text-slate-100 flex items-center gap-2">
+            <h2 id="live-record-title" className="text-base font-semibold text-slate-100 flex items-center gap-2">
               Live Classroom Recorder
             </h2>
           </div>
           <p className="text-xs text-slate-400 mt-1">
-            Record your professor&apos;s live lecture in the classroom. Audio will be stored, indexed, and made voice-searchable immediately.
+            Record with the lecturer’s permission. Audio is saved first; search becomes available only after transcription completes.
           </p>
         </div>
 
+        {!isRecording && !recordedBlob && (
+          <div className="mb-4 rounded-xl border border-slate-700 bg-slate-900 p-3 text-xs text-slate-300 space-y-2">
+            <p>When cloud transcription is configured, saved audio is sent to Gnani. Browser speech recognition may also use your browser provider.</p>
+            <label className="flex gap-2 items-start"><input type="checkbox" checked={consent} onChange={e => setConsent(e.target.checked)} /><span>I have permission from the lecturer and anyone recorded, and understand audio will be uploaded.</span></label>
+            <label className="flex gap-2 items-start"><input type="checkbox" checked={captionsEnabled} onChange={e => setCaptionsEnabled(e.target.checked)} /><span>Enable optional unverified browser captions.</span></label>
+          </div>
+        )}
         {/* Setup Configuration */}
         <div className="space-y-3 mb-4">
           <div>
@@ -321,7 +349,7 @@ export const LiveClassRecorderModal: React.FC<LiveClassRecorderModalProps> = ({
             <input
               type="text"
               value={title}
-              disabled={isRecording || isSaving}
+              disabled={isRecording || isSaving || !!recordedBlob}
               onChange={(e) => setTitle(e.target.value)}
               placeholder="e.g. Data Structures: Graphs & BFS/DFS Traversal"
               className="w-full h-9 px-3 rounded-lg bg-slate-900 border border-slate-800 text-xs text-slate-100 placeholder-slate-500 focus:outline-none focus:border-sky-500 font-normal"
@@ -338,7 +366,7 @@ export const LiveClassRecorderModal: React.FC<LiveClassRecorderModalProps> = ({
             </label>
             <select
               value={languageCode}
-              disabled={isRecording || isSaving}
+              disabled={isRecording || isSaving || !!recordedBlob}
               onChange={(e) => setLanguageCode(e.target.value)}
               className="w-full h-9 px-3 rounded-lg bg-slate-900 border border-slate-800 text-xs text-slate-100 focus:outline-none focus:border-sky-500 font-normal"
             >
@@ -366,7 +394,7 @@ export const LiveClassRecorderModal: React.FC<LiveClassRecorderModalProps> = ({
               </span>
             ) : (
               <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-slate-800/80 text-slate-400 text-[11px] font-mono">
-                READY TO RECORD
+                {recordedBlob ? 'UNSAVED RECORDING · BACKUP AVAILABLE' : 'READY TO RECORD'}
               </span>
             )}
           </div>
@@ -386,7 +414,7 @@ export const LiveClassRecorderModal: React.FC<LiveClassRecorderModalProps> = ({
             {liveSegments.length === 0 && !interimText ? (
               <p className="text-[11px] text-slate-500 italic text-center pt-2">
                 {isRecording
-                  ? 'Listening for teacher speech... Sentences will be indexed live.'
+                  ? captionsEnabled ? 'Listening for optional browser captions (unverified).' : 'Recording audio; browser captions are off.'
                   : 'Start recording when your teacher begins speaking in class.'}
               </p>
             ) : (
@@ -442,16 +470,16 @@ export const LiveClassRecorderModal: React.FC<LiveClassRecorderModalProps> = ({
                   onClick={handleDiscard}
                   className="px-3.5 py-2 rounded-lg text-xs font-medium text-slate-400 hover:text-white bg-slate-900 hover:bg-slate-850 transition-colors"
                 >
-                  Cancel
+                  {recordedBlob ? 'Discard' : 'Cancel'}
                 </button>
                 <button
                   type="button"
-                  onClick={handleStartLiveRecording}
-                  disabled={isSaving}
+                  onClick={recordedBlob ? () => saveRecording(recordedBlob) : handleStartLiveRecording}
+                  disabled={isSaving || (!recordedBlob && !consent)}
                   className="btn-press flex items-center gap-2 px-4 py-2 rounded-xl text-xs font-semibold text-white bg-rose-600 hover:bg-rose-500 shadow-lg shadow-rose-950 transition-colors"
                 >
                   <Radio className="size-3.5 animate-pulse" />
-                  <span>Start Live Recording</span>
+                  <span>{isSaving ? 'Saving…' : recordedBlob ? 'Retry save' : 'Start recording'}</span>
                 </button>
               </>
             ) : (
