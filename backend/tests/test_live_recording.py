@@ -141,3 +141,25 @@ async def test_mock_batch_ready_and_failure(monkeypatch, tmp_path):
     await main.process_batch_transcription(lecture_id,path,f"{lecture_id}.wav")
     assert (await db.get_lecture(lecture_id))["status"] == "FAILED"
     assert await db.get_all_segments(lecture_id) == []
+
+
+@pytest.mark.anyio
+async def test_cloud_write_failure_preserves_same_id_retry(monkeypatch, tmp_path):
+    import uuid
+    from unittest.mock import AsyncMock
+    original = db.create_lecture
+    monkeypatch.setattr(db,"create_lecture",AsyncMock(side_effect=RuntimeError("synthetic persistence failure")))
+    transport=ASGITransport(app=app)
+    recording_id=str(uuid.uuid4())
+    audio=generate_test_wav_bytes(3)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        def files():return {"file":("lecture.wav",audio,"audio/wav")}
+        data={"recording_id":recording_id}
+        failed=await client.post("/api/lectures/record",files=files(),data=data)
+        assert failed.status_code==503
+        assert (tmp_path / f"raw_live_{recording_id}.webm").read_bytes()==audio
+        monkeypatch.setattr(db,"create_lecture",original)
+        recovered=await client.post("/api/lectures/record",files=files(),data=data)
+        assert recovered.status_code==200,recovered.text
+        assert recovered.json()["lecture_id"]==recording_id
+        assert len(await db.list_lectures())==1

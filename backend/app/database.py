@@ -1,7 +1,7 @@
 """
 ClassTrace Database Adapter
 Supports Supabase PostgreSQL as primary production database, with an automatic
-local SQLite fallback engine for offline development and local test evaluation.
+local SQLite engine when cloud storage is not configured. Never silently mix stores.
 """
 
 import os
@@ -31,12 +31,13 @@ class DatabaseAdapter:
         if self.use_supabase:
             try:
                 from supabase import create_client, Client
-                key = settings.SUPABASE_SERVICE_ROLE_KEY or settings.SUPABASE_ANON_KEY
+                key = settings.SUPABASE_SERVICE_ROLE_KEY
+                if not key: raise RuntimeError('Cloud database writes require a service role key.')
                 self.supabase_client: Client = create_client(settings.SUPABASE_URL, key)
-                logger.info(f"Connected to Supabase PostgreSQL at {settings.SUPABASE_URL}")
+                logger.info("Configured Supabase PostgreSQL client.")
             except Exception as e:
-                logger.error(f"Failed to initialize Supabase client: {e}. Falling back to local database.")
-                self.use_supabase = False
+                logger.error("Failed to initialize the configured cloud database.")
+                raise RuntimeError("Cloud database configuration is unavailable.") from e
 
         if not self.use_supabase:
             logger.info(f"Using local SQLite storage at {LOCAL_DB_PATH}")
@@ -136,7 +137,8 @@ class DatabaseAdapter:
         if self.use_supabase and self.supabase_client:
             try:
                 res = self.supabase_client.table("lectures").insert(record).execute()
-                return res.data[0] if res.data else record
+                if not res.data: raise RuntimeError("Cloud database did not confirm lecture creation.")
+                return res.data[0]
             except Exception as e:
                 logger.error("Supabase create_lecture failed.")
                 raise
@@ -173,12 +175,11 @@ class DatabaseAdapter:
         if language_detected is not None:
             updates["language_detected"] = language_detected
 
-        if self.use_supabase and self.supabase_client:
-            try:
-                self.supabase_client.table("lectures").update(updates).eq("id", lecture_id).execute()
-                return True
-            except Exception as e:
-                logger.error(f"Supabase update_lecture_status error: {e}")
+        if self.use_supabase:
+            res = self.supabase_client.table("lectures").update(updates).eq("id", lecture_id).execute()
+            if not res.data:
+                raise RuntimeError("Cloud database did not confirm lecture update.")
+            return True
 
         conn = self._get_sqlite_conn()
         cursor = conn.cursor()
@@ -202,22 +203,17 @@ class DatabaseAdapter:
         return True
 
     async def list_lectures(self) -> List[Dict[str, Any]]:
-        if self.use_supabase and self.supabase_client:
-            try:
-                res = self.supabase_client.table("lectures").select("*").order("created_at", desc=True).execute()
-                lectures = res.data or []
-                # Fetch segment counts
-                for lec in lectures:
-                    seg_res = self.supabase_client.table("transcript_segments").select("id", count="exact").eq("lecture_id", lec["id"]).execute()
-                    lec["segment_count"] = seg_res.count if seg_res.count is not None else 0
-                return lectures
-            except Exception as e:
-                logger.error(f"Supabase list_lectures error: {e}")
+        if self.use_supabase:
+            res = self.supabase_client.table("lectures").select("*").order("created_at", desc=True).execute()
+            lectures = res.data or []
+            for lec in lectures:
+                lec["segment_count"] = len(await self.get_all_segments(lec["id"])) if lec["status"] == "COMPLETED" else 0
+            return lectures
 
         conn = self._get_sqlite_conn()
         cursor = conn.cursor()
         cursor.execute("""
-            SELECT l.*, COUNT(CASE WHEN NOT (s.transcript LIKE 'Live lecture recording of %' AND s.transcript LIKE '%. Audio captured and stored successfully.') THEN s.id END) as segment_count
+            SELECT l.*, COUNT(CASE WHEN l.status = 'COMPLETED' AND NOT (s.transcript LIKE 'Live lecture recording of %' AND s.transcript LIKE '%. Audio captured and stored successfully.') THEN s.id END) as segment_count
             FROM lectures l
             LEFT JOIN transcript_segments s ON l.id = s.lecture_id
             GROUP BY l.id
@@ -228,17 +224,15 @@ class DatabaseAdapter:
         return rows
 
     async def get_lecture(self, lecture_id: str) -> Optional[Dict[str, Any]]:
-        if self.use_supabase and self.supabase_client:
-            try:
-                res = self.supabase_client.table("lectures").select("*").eq("id", lecture_id).execute()
-                if res.data:
-                    lec = res.data[0]
-                    seg_res = self.supabase_client.table("transcript_segments").select("*").eq("lecture_id", lecture_id).order("sequence_order").execute()
-                    lec["segments"] = [seg for seg in (seg_res.data or []) if not is_status_placeholder(seg)]
-                    lec["segment_count"] = len(lec["segments"])
-                    return lec
-            except Exception as e:
-                logger.error(f"Supabase get_lecture error: {e}")
+        if self.use_supabase:
+            res = self.supabase_client.table("lectures").select("*").eq("id", lecture_id).execute()
+            if not res.data:
+                return None
+            lec = res.data[0]
+            segs = await self.get_all_segments(lecture_id) if lec["status"] == "COMPLETED" else []
+            lec["segments"] = segs
+            lec["segment_count"] = len(segs)
+            return lec
 
         conn = self._get_sqlite_conn()
         cursor = conn.cursor()
@@ -250,7 +244,7 @@ class DatabaseAdapter:
 
         lec = dict(row)
         cursor.execute("SELECT * FROM transcript_segments WHERE lecture_id = ? ORDER BY sequence_order ASC", (lecture_id,))
-        lec["segments"] = [dict(s) for s in cursor.fetchall() if not is_status_placeholder(dict(s))]
+        lec["segments"] = [dict(s) for s in cursor.fetchall() if not is_status_placeholder(dict(s))] if lec["status"] == "COMPLETED" else []
         lec["segment_count"] = len(lec["segments"])
         conn.close()
         return lec
@@ -275,12 +269,12 @@ class DatabaseAdapter:
                 "sequence_order": idx
             })
 
-        if self.use_supabase and self.supabase_client:
-            try:
-                self.supabase_client.table("transcript_segments").insert(records).execute()
-                return records
-            except Exception as e:
-                logger.error(f"Supabase save_transcript_segments error: {e}")
+        if self.use_supabase:
+            if records:
+                res = self.supabase_client.table("transcript_segments").insert(records).execute()
+                if len(res.data or []) != len(records):
+                    raise RuntimeError("Cloud database did not confirm segment persistence.")
+            return records
 
         conn = self._get_sqlite_conn()
         cursor = conn.cursor()
@@ -298,10 +292,8 @@ class DatabaseAdapter:
 
     async def replace_transcript_segments(self, lecture_id: str, segments: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
         """Replace previous transcript and index records rather than appending duplicates."""
-        if self.use_supabase and self.supabase_client:
-            self.supabase_client.table("lecture_embeddings").delete().eq("lecture_id", lecture_id).execute()
-            self.supabase_client.table("transcript_segments").delete().eq("lecture_id", lecture_id).execute()
-            return await self.save_transcript_segments(lecture_id, segments)
+        if self.use_supabase:
+            raise RuntimeError("Cloud transcript replacement requires complete_transcription.")
         records = [{"id": str(uuid.uuid4()), "lecture_id": lecture_id, "start_time": seg["start_time"],
                     "end_time": seg["end_time"], "transcript": seg["transcript"],
                     "speaker": seg["speaker"], "sequence_order": i} for i, seg in enumerate(segments)]
@@ -317,6 +309,41 @@ class DatabaseAdapter:
             conn.close()
         return records
 
+    async def complete_transcription(self, lecture_id: str, segments: List[Dict[str, Any]], embeddings: List[List[float]]):
+        """Commit source segments, vectors and ready state together or not at all."""
+        import math
+        if not segments or len(segments) != len(embeddings):
+            raise ValueError("Incomplete transcript index")
+        records = []
+        for i, (seg, emb) in enumerate(zip(segments, embeddings)):
+            if is_status_placeholder(seg) or len(emb) != 384 or any(not math.isfinite(value) for value in emb):
+                raise ValueError("Invalid transcript index")
+            records.append({"id": str(uuid.uuid4()), "lecture_id": lecture_id, "start_time": seg["start_time"],
+                        "end_time": seg["end_time"], "transcript": seg["transcript"], "speaker": seg["speaker"],
+                        "sequence_order": i, "embedding": emb})
+        if self.use_supabase:
+            res = self.supabase_client.rpc("complete_lecture_transcription", {"p_lecture_id":lecture_id, "p_segments":records}).execute()
+            if res.data != len(records):
+                raise RuntimeError("Cloud database did not confirm transcript completion.")
+            return
+        now = datetime.now(timezone.utc).isoformat()
+        conn = self._get_sqlite_conn()
+        try:
+            with conn:
+                if not conn.execute("SELECT id FROM lectures WHERE id=?", (lecture_id,)).fetchone():
+                    raise RuntimeError("Lecture not found")
+                conn.execute("DELETE FROM lecture_embeddings WHERE lecture_id=?", (lecture_id,))
+                conn.execute("DELETE FROM transcript_segments WHERE lecture_id=?", (lecture_id,))
+                conn.executemany("""INSERT INTO transcript_segments
+                  (id,lecture_id,start_time,end_time,transcript,speaker,sequence_order)
+                  VALUES (:id,:lecture_id,:start_time,:end_time,:transcript,:speaker,:sequence_order)""", records)
+                conn.executemany("""INSERT INTO lecture_embeddings
+                  (id,segment_id,lecture_id,embedding_json,created_at) VALUES (?,?,?,?,?)""",
+                  [(str(uuid.uuid4()),r["id"],lecture_id,json.dumps(r["embedding"]),now) for r in records])
+                conn.execute("UPDATE lectures SET status='COMPLETED',error_message=NULL,updated_at=? WHERE id=?", (now,lecture_id))
+        finally:
+            conn.close()
+
     async def save_embeddings(self, embeddings_data: List[Dict[str, Any]]):
         """Store segment embeddings (JSON format for SQLite / vector for pgvector)."""
         now = datetime.now(timezone.utc).isoformat()
@@ -330,6 +357,13 @@ class DatabaseAdapter:
                 "created_at": now
             })
 
+        if self.use_supabase:
+            cloud_records = [{**{k:v for k,v in row.items() if k != "embedding_json"}, "embedding":json.loads(row["embedding_json"])} for row in records]
+            if cloud_records:
+                res = self.supabase_client.table("lecture_embeddings").insert(cloud_records).execute()
+                if len(res.data or []) != len(cloud_records):
+                    raise RuntimeError("Cloud database did not confirm embeddings.")
+            return
         conn = self._get_sqlite_conn()
         cursor = conn.cursor()
         cursor.executemany("""
@@ -340,7 +374,26 @@ class DatabaseAdapter:
         conn.close()
 
     async def get_all_segments(self, lecture_id: Optional[str] = None) -> List[Dict[str, Any]]:
-        """Fetch all segments across specified lecture or all completed lectures."""
+        """Fetch all source segments across completed lectures only."""
+        if self.use_supabase:
+            records = []
+            offset = 0
+            while True:
+                query = self.supabase_client.table("transcript_segments").select(
+                    "*,lecture:lectures!inner(title,audio_url,status)"
+                ).eq("lecture.status", "COMPLETED")
+                if lecture_id:
+                    query = query.eq("lecture_id", lecture_id)
+                batch = query.order("lecture_id").order("sequence_order").range(offset,offset+499).execute().data or []
+                for row in batch:
+                    lecture = row.get("lecture")
+                    if lecture and lecture.get("status") == "COMPLETED" and not is_status_placeholder(row):
+                        records.append({**{k:v for k,v in row.items() if k != "lecture"},
+                                        "lecture_title":lecture["title"], "audio_url":lecture["audio_url"]})
+                if len(batch) < 500:
+                    break
+                offset += 500
+            return records
         conn = self._get_sqlite_conn()
         cursor = conn.cursor()
 
@@ -369,6 +422,13 @@ class DatabaseAdapter:
 
     async def create_or_update_job(self, job_id: str, lecture_id: str, status: str, message: str, progress: int = 0):
         now = datetime.now(timezone.utc).isoformat()
+        if self.use_supabase:
+            res = self.supabase_client.table("processing_jobs").upsert({
+                "job_id":job_id,"lecture_id":lecture_id,"status":status,"message":message,
+                "progress_percentage":progress,"updated_at":now
+            }, on_conflict="job_id").execute()
+            if not res.data: raise RuntimeError("Cloud database did not confirm job status.")
+            return
         conn = self._get_sqlite_conn()
         cursor = conn.cursor()
         cursor.execute("""
@@ -384,6 +444,9 @@ class DatabaseAdapter:
         conn.close()
 
     async def get_job(self, job_id: str) -> Optional[Dict[str, Any]]:
+        if self.use_supabase:
+            res = self.supabase_client.table("processing_jobs").select("*").eq("job_id",job_id).execute()
+            return res.data[0] if res.data else None
         conn = self._get_sqlite_conn()
         cursor = conn.cursor()
         cursor.execute("SELECT * FROM processing_jobs WHERE job_id = ?", (job_id,))

@@ -286,7 +286,7 @@ async def process_batch_transcription(lecture_id: str, local_audio_path: str, fi
                 "start_time": 0.0,
                 "end_time": dur,
                 "transcript": transcript_json["full_transcript"],
-                "speaker": "Teacher"
+                "speaker": "Unidentified speaker"
             }]
 
         # 6. Validate genuine provider-sourced text; never index a status placeholder.
@@ -294,20 +294,14 @@ async def process_batch_transcription(lecture_id: str, local_audio_path: str, fi
         segments = validate_recording_segments(segments, duration)
         if not segments:
             raise GnaniAPIError("Transcription returned no usable speech.")
-        saved_segments = await db.replace_transcript_segments(lecture_id, segments)
-
-        # 7. Compute multilingual dense embeddings for semantic search
-        texts = [s["transcript"] for s in saved_segments]
-        embeddings = retrieval_engine.compute_embeddings_batch(texts)
-        embeddings_to_save = [
-            {"segment_id": s["id"], "lecture_id": lecture_id, "embedding": emb}
-            for s, emb in zip(saved_segments, embeddings)
-        ]
-        await db.save_embeddings(embeddings_to_save)
-
-        # 8. Update lecture status
-        await db.update_lecture_status(lecture_id, status="COMPLETED")
-        await db.create_or_update_job(job_id, lecture_id, "COMPLETED", "Lecture transcription and semantic indexing completed.", progress=100)
+        embeddings = retrieval_engine.compute_embeddings_batch([s["transcript"] for s in segments])
+        await db.complete_transcription(lecture_id, segments, embeddings)
+        # Completion of the transaction is the source of truth. A later job-log
+        # error must not mark already-committed source evidence as failed.
+        try:
+            await db.create_or_update_job(job_id, lecture_id, "COMPLETED", "Lecture transcription and semantic indexing completed.", progress=100)
+        except Exception:
+            logger.warning("Transcript committed; job metadata update unavailable.")
         logger.info(f"Lecture {lecture_id} successfully transcribed with Gnani AI.")
 
     except GnaniConfigurationError as exc:
@@ -472,11 +466,16 @@ async def record_live_lecture(
         raise HTTPException(status_code=409, detail="Recording identifier already used.")
     std_filename = f"{lecture_id}.wav"
     std_path = AUDIO_STORAGE_DIR / std_filename
+    created_here = False
     try:
         with raw_path.open("xb") as handle:
             handle.write(contents)
+            created_here = True
     except FileExistsError:
-        raise HTTPException(status_code=409, detail="An upload is already being saved. Retry shortly.")
+        # A prior cloud response may have been lost after the audio write. Reuse
+        # only the exact same recording bytes; never overwrite another recording.
+        if raw_path.read_bytes() != contents:
+            raise HTTPException(status_code=409, detail="Recording identifier already used; retry with the original recording.")
     try:
         audio_processor.convert_to_standard_wav(str(raw_path), str(std_path))
         duration = audio_processor.get_audio_duration(str(std_path))
@@ -487,8 +486,9 @@ async def record_live_lecture(
                 raise ValueError("Caption payload too large")
             validate_recording_segments(json.loads(segments_json), duration)
     except Exception:
-        raw_path.unlink(missing_ok=True)
-        std_path.unlink(missing_ok=True)
+        if created_here:
+            raw_path.unlink(missing_ok=True)
+            std_path.unlink(missing_ok=True)
         raise HTTPException(status_code=422, detail="Recording could not be decoded or captions were invalid. Your local backup is safe.")
     record = {
         "id": lecture_id, "title": lecture_title, "filename": std_filename,
@@ -501,9 +501,9 @@ async def record_live_lecture(
     try:
         created_lecture = await db.create_lecture(record)
     except Exception:
-        raw_path.unlink(missing_ok=True)
-        std_path.unlink(missing_ok=True)
-        raise HTTPException(status_code=503, detail="Recording could not be saved. Retry your local backup.")
+        # Preserve files on ambiguous database results: the row may have committed
+        # before the network response was lost. Same-ID/bytes retry reconciles it.
+        raise HTTPException(status_code=503, detail="Recording save could not be confirmed. Retry your local backup.")
     created_lecture["segment_count"] = 0
     if settings.is_gnani_configured:
         background_tasks.add_task(process_batch_transcription, lecture_id, str(std_path), std_filename, language_code)
